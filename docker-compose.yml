@@ -106,6 +106,5 @@ networks:
     # NOTE: We intentionally do NOT set 'internal: true' here because the
     # sandbox needs outbound internet access to navigate to and screenshot
     # external URLs for phishing link analysis. Application-level SSRF
-    # protection (IP validation on every request via page.route) blocks
+    # protection (IP validation through context-wide HTTP/WebSocket routing) blocks
     # all requests to private subnets, loopback, and Docker gateways.
-

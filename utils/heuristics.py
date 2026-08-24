@@ -1,6 +1,9 @@
 import os
 import re
 import socket
+import time
+import threading
+import queue
 from urllib.parse import urlparse
 from email.utils import parseaddr
 
@@ -15,33 +18,118 @@ SAFE_DOMAINS = {
     'paypal.com', 'netflix.com', 'chase.com', 'bankofamerica.com'
 }
 
-_system_online_cached = None
+_dns_cache = {}
+_dns_cache_lock = threading.Lock()
+_dns_queue = queue.Queue(maxsize=64)
+_dns_workers = []
+_dns_workers_lock = threading.Lock()
+_DNS_WORKER_LIMIT = 4
+_DNS_CACHE_LIMIT = 1024
 
-def is_system_online():
-    global _system_online_cached
-    if _system_online_cached is not None:
-        return _system_online_cached
-    try:
-        # Check if we can resolve a known reliable host
-        socket.gethostbyname("google.com")
-        _system_online_cached = True
-    except Exception:
-        _system_online_cached = False
-    return _system_online_cached
 
-def domain_resolves(domain):
-    # Ignore local/test domains or common mocks
-    if not domain or domain.endswith('.local') or 'localhost' in domain or 'example.com' in domain:
-        return True
-    # If the system is offline, assume it resolves to prevent false positives
-    if not is_system_online():
-        return True
+def _resolve_domain(domain):
     try:
-        socket.setdefaulttimeout(1.5)
-        socket.gethostbyname(domain)
+        socket.getaddrinfo(domain, None, type=socket.SOCK_STREAM)
         return True
-    except Exception:
+    except socket.gaierror:
         return False
+    except Exception:
+        return None
+
+
+def _dns_worker():
+    while True:
+        domain, completed, result_holder = _dns_queue.get()
+        try:
+            try:
+                value = _resolve_domain(domain)
+            except Exception:
+                value = None
+            result_holder['value'] = value
+            with _dns_cache_lock:
+                if len(_dns_cache) >= _DNS_CACHE_LIMIT and domain not in _dns_cache:
+                    _dns_cache.pop(next(iter(_dns_cache)), None)
+                ttl = 300 if value is not None else 30
+                _dns_cache[domain] = (value, time.monotonic() + ttl)
+        finally:
+            completed.set()
+            _dns_queue.task_done()
+
+
+def _ensure_dns_workers():
+    with _dns_workers_lock:
+        while len(_dns_workers) < _DNS_WORKER_LIMIT:
+            worker = threading.Thread(
+                target=_dns_worker,
+                name=f'EmailAssessorDNS-{len(_dns_workers) + 1}',
+                daemon=True,
+            )
+            worker.start()
+            _dns_workers.append(worker)
+
+
+def resolve_domains(domains, timeout=1.5, max_domains=20):
+    """Resolve a bounded set concurrently without stalling the analysis UI.
+
+    ``None`` means the check timed out or could not be completed. Callers must
+    treat that as unknown, not as evidence of a fake domain.
+    """
+    now = time.monotonic()
+    unique = []
+    for domain in domains:
+        cleaned = (domain or '').lower().strip('.')
+        if cleaned and cleaned not in unique:
+            unique.append(cleaned)
+        if len(unique) >= max_domains:
+            break
+
+    results = {}
+    pending = []
+    with _dns_cache_lock:
+        expired = [domain for domain, (_, expiry) in _dns_cache.items() if expiry <= now]
+        for domain in expired:
+            _dns_cache.pop(domain, None)
+        for domain in unique:
+            cached = _dns_cache.get(domain)
+            if cached and cached[1] > now:
+                results[domain] = cached[0]
+            else:
+                pending.append(domain)
+
+    if not pending:
+        return results
+
+    _ensure_dns_workers()
+    jobs = []
+    for domain in pending:
+        completed = threading.Event()
+        result_holder = {}
+        try:
+            _dns_queue.put_nowait((domain, completed, result_holder))
+            jobs.append((domain, completed, result_holder))
+        except queue.Full:
+            results[domain] = None
+
+    deadline = time.monotonic() + max(0.0, timeout)
+    for domain, completed, result_holder in jobs:
+        remaining = max(0.0, deadline - time.monotonic())
+        if completed.wait(remaining):
+            results[domain] = result_holder.get('value')
+        else:
+            results[domain] = None
+
+    for domain in pending:
+        results.setdefault(domain, None)
+    return results
+
+
+def is_same_or_subdomain(candidate, expected):
+    """Compare hostnames using DNS label boundaries, never raw suffixes."""
+    candidate = (candidate or '').strip('.').lower()
+    expected = (expected or '').strip('.').lower()
+    return bool(candidate and expected) and (
+        candidate == expected or candidate.endswith('.' + expected)
+    )
 
 def levenshtein_distance(s1, s2):
     if len(s1) < len(s2):
@@ -148,10 +236,10 @@ class HeuristicsAnalyzer:
     def get_domain(url):
         try:
             parsed = urlparse(url)
-            domain = parsed.netloc.lower()
+            domain = (parsed.hostname or '').lower().strip('.')
             if domain.startswith("www."):
                 domain = domain[4:]
-            return domain
+            return domain.encode('idna').decode('ascii') if domain else ''
         except Exception:
             return ""
 
@@ -161,7 +249,11 @@ class HeuristicsAnalyzer:
             return ""
         name, addr = parseaddr(email_str)
         if addr and "@" in addr:
-            return addr.split("@")[-1].lower()
+            domain = addr.rsplit("@", 1)[-1].lower().strip('.')
+            try:
+                return domain.encode('idna').decode('ascii')
+            except Exception:
+                return ""
         return ""
 
     @classmethod
@@ -180,6 +272,11 @@ class HeuristicsAnalyzer:
         
         sender_domain = cls.get_email_domain(email_data['from'])
         links = email_data['links']
+        links_with_domains = [(link, cls.get_domain(link.get('url', ''))) for link in links]
+        resolutions = resolve_domains(
+            ['example.com', sender_domain] + [domain for _, domain in links_with_domains]
+        )
+        dns_available = any(value is True for value in resolutions.values())
         
         # Verify sender domain validity
         if sender_domain:
@@ -187,17 +284,16 @@ class HeuristicsAnalyzer:
             if lookalike_brand:
                 flags['fake_domain_detected'] = True
                 reasons.append(f"Sender domain '{sender_domain}' appears to impersonate legitimate brand domain '{lookalike_brand}'")
-            elif not domain_resolves(sender_domain):
+            elif dns_available and resolutions.get(sender_domain) is False:
                 flags['fake_domain_detected'] = True
                 reasons.append(f"Sender domain '{sender_domain}' does not resolve in DNS (likely a fake domain)")
         
         mismatched_domains = []
-        for link in links:
+        for link, link_domain in links_with_domains:
             url = link['url']
             if url.strip() == "https://aka.ms/LearnAboutSenderIdentification":
                 continue # Link-parsing exemption rule
 
-            link_domain = cls.get_domain(url)
             if not link_domain:
                 continue
                 
@@ -210,31 +306,32 @@ class HeuristicsAnalyzer:
             if lookalike_brand:
                 flags['fake_domain_detected'] = True
                 reasons.append(f"Link destination domain '{link_domain}' appears to impersonate legitimate brand domain '{lookalike_brand}'")
-            elif not domain_resolves(link_domain):
+            elif dns_available and resolutions.get(link_domain) is False:
                 flags['fake_domain_detected'] = True
                 reasons.append(f"Link destination domain '{link_domain}' does not resolve in DNS (likely a fake domain)")
                 
             if sender_domain and link_domain != sender_domain:
-                if link_domain not in SAFE_DOMAINS and not sender_domain.endswith(link_domain) and not link_domain.endswith(sender_domain):
+                if (
+                    link_domain not in SAFE_DOMAINS
+                    and not is_same_or_subdomain(sender_domain, link_domain)
+                    and not is_same_or_subdomain(link_domain, sender_domain)
+                ):
                     mismatched_domains.append(link_domain)
                     
             anchor = link['anchor_text']
             if anchor:
-                anchor_cleaned = anchor.lower().strip()
-                if "http" in anchor_cleaned or "." in anchor_cleaned:
-                    anchor_domain = anchor_cleaned
-                    if "://" in anchor_domain:
-                        anchor_domain = cls.get_domain(anchor_domain)
-                    else:
-                        anchor_domain = re.sub(r'https?://', '', anchor_domain).split('/')[0].split('@')[-1]
-                    
-                    if anchor_domain.startswith("www."):
-                        anchor_domain = anchor_domain[4:]
-                        
-                    if anchor_domain and link_domain and anchor_domain != link_domain:
-                        if anchor_domain in SAFE_DOMAINS or '.' in anchor_domain:
-                            flags['display_text_mismatch'] = True
-                            reasons.append(f"Link text domain mismatch: Text says '{anchor}' but link destination is '{url}'")
+                anchor_cleaned = anchor.lower().strip().strip('.,;:()[]{}<>')
+                looks_like_url = re.fullmatch(
+                    r'(?:h(?:tt|xx)p(?:s)?://)?(?:www\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?:[/:?#].*)?',
+                    anchor_cleaned,
+                    re.I
+                )
+                if looks_like_url:
+                    anchor_url = anchor_cleaned if '://' in anchor_cleaned else 'https://' + anchor_cleaned
+                    anchor_domain = cls.get_domain(anchor_url)
+                    if anchor_domain and link_domain and not is_same_or_subdomain(anchor_domain, link_domain) and not is_same_or_subdomain(link_domain, anchor_domain):
+                        flags['display_text_mismatch'] = True
+                        reasons.append(f"Link text domain mismatch: Text says '{anchor}' but link destination is '{url}'")
 
         if mismatched_domains:
             if is_sender_whitelisted:

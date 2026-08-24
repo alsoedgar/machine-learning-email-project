@@ -2,11 +2,10 @@ import os
 import sys
 import json
 import csv
-import time
-import re
 import subprocess
-from functools import wraps
-from collections import defaultdict
+import secrets
+import socket
+from urllib.parse import urlsplit
 
 def _ensure_virtualenv():
     # Skip check if compiled as a standalone PyInstaller binary
@@ -37,12 +36,11 @@ def _ensure_virtualenv():
 
 _ensure_virtualenv()
 
-from flask import Flask, request, redirect, url_for, abort, make_response, render_template, jsonify
+from flask import Flask, request, render_template, jsonify
 from flask_wtf.csrf import CSRFProtect
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
-from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required
-from werkzeug.utils import secure_filename  # <-- Add this import
+from werkzeug.serving import make_server
 
 # Corrected module import from 'EmailAnalyzersrc' to 'EmailAnalyzer'
 from analyzer import EmailAnalyzer
@@ -60,7 +58,9 @@ template_dir = resource_path('templates')
 static_dir = resource_path('static')
 
 app = Flask(__name__, template_folder=template_dir, static_folder=static_dir)
-app.config['SECRET_KEY'] = os.environ.get('FLASK_SECRET_KEY', 'your-secret-key-here')
+app.config['SECRET_KEY'] = os.environ.get('FLASK_SECRET_KEY') or secrets.token_urlsafe(32)
+app.config['MAX_CONTENT_LENGTH'] = 12 * 1024 * 1024
+TRUSTED_LOCAL_HOSTS = {'localhost', '127.0.0.1', '::1'}
 
 # Initialize Flask-WTF CSRF protection
 csrf = CSRFProtect(app)
@@ -69,46 +69,12 @@ csrf = CSRFProtect(app)
 limiter = Limiter(
     app=app,
     key_func=get_remote_address,
-    default_limits=["200 per day", "50 per hour"]
+    default_limits=["2000 per day", "500 per hour"],
+    storage_uri="memory://"
 )
 
-# Initialize Flask-Login
-login_manager = LoginManager()
-login_manager.init_app(app)
-
-# Define the write directory (EXE folder if frozen, script folder if running from source)
-if getattr(sys, 'frozen', False):
-    write_base_dir = os.path.dirname(sys.executable)
-    UPLOAD_FOLDER = os.path.join(write_base_dir, 'uploads')
-else:
-    # If running inside Docker, write base directory is /app/data to persist in a write-safe volume
-    if os.path.exists('/.dockerenv') or os.environ.get('IS_DOCKER') == 'true':
-        write_base_dir = '/app/data'
-        UPLOAD_FOLDER = '/app/uploads'  # Dedicated volume mount for uploads
-    else:
-        write_base_dir = os.path.dirname(os.path.abspath(__file__))
-        UPLOAD_FOLDER = os.path.join(write_base_dir, 'uploads')
-
-# Define the upload folder in a writable directory
-app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
-
-# Create the upload folder if it doesn't exist
-os.makedirs(UPLOAD_FOLDER, exist_ok=True)
-
-# Initialize the Email Analyzer with the writable directory path
-analyzer = EmailAnalyzer(model_dir=write_base_dir)
-
-# Fix: Initialize global request counts to resolve "request_counts is not defined"
-request_counts = defaultdict(int)
-rate_limits = defaultdict(list)
-
-class User(UserMixin):
-    def __init__(self, id):
-        self.id = id
-
-@login_manager.user_loader
-def load_user(user_id):
-    return User(user_id)
+# EmailAnalyzer selects a writable source, Docker, or packaged-app data path.
+analyzer = EmailAnalyzer()
 
 # Add strict security headers to all Flask responses
 @app.after_request
@@ -118,30 +84,83 @@ def add_security_headers(response):
     response.headers['X-XSS-Protection'] = '1; mode=block'
     response.headers['Content-Security-Policy'] = (
         "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-        "font-src 'self' https://fonts.gstatic.com; "
+        "script-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "font-src 'self' data:; "
         "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "object-src 'none'; base-uri 'self'; form-action 'none'; "
         "frame-ancestors 'none';"
     )
-    response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
+    response.headers['Referrer-Policy'] = 'no-referrer'
+    response.headers['Permissions-Policy'] = 'camera=(), microphone=(), geolocation=(), payment=(), usb=()'
+    response.headers['Cross-Origin-Opener-Policy'] = 'same-origin'
+    response.headers['Cache-Control'] = 'no-store'
     return response
 
-# Rate limiting decorator
-def rate_limit(func):
-    @wraps(func)
-    def wrapped_func(*args, **kwargs):
-        client_ip = request.remote_addr
-        now = time.time()
-        
-        # Sliding window tracking (10 requests per minute limit)
-        rate_limits[client_ip] = [t for t in rate_limits[client_ip] if now - t < 60]
-        if len(rate_limits[client_ip]) >= 10:
-            abort(429)  # Too Many Requests
-            
-        rate_limits[client_ip].append(now)
-        return func(*args, **kwargs)
-    return wrapped_func
+
+@app.before_request
+def enforce_local_api_requests():
+    """Keep every route local and reject cross-site/non-JSON mutations."""
+    try:
+        request_hostname = urlsplit(request.host_url).hostname
+    except (TypeError, ValueError):
+        request_hostname = None
+    request_hostname = (request_hostname or '').lower().rstrip('.')
+    if request_hostname not in TRUSTED_LOCAL_HOSTS:
+        return jsonify({'error': 'This dashboard only accepts local hostnames'}), 400
+
+    if not request.path.startswith('/api/') or request.method in {'GET', 'HEAD', 'OPTIONS'}:
+        return None
+
+    fetch_site = request.headers.get('Sec-Fetch-Site', '').lower()
+    if fetch_site and fetch_site not in {'same-origin', 'same-site', 'none'}:
+        return jsonify({'error': 'Cross-site API requests are not allowed'}), 403
+
+    origin = request.headers.get('Origin')
+    if origin:
+        parsed_origin = urlsplit(origin)
+        if (
+            parsed_origin.scheme.lower() != request.scheme.lower()
+            or parsed_origin.netloc.lower() != request.host.lower()
+        ):
+            return jsonify({'error': 'Request origin does not match this dashboard'}), 403
+
+    if not request.is_json:
+        return jsonify({'error': 'Content-Type must be application/json'}), 415
+    return None
+
+
+@app.errorhandler(413)
+def request_too_large(_error):
+    return jsonify({'error': 'Request body exceeds the 12 MB limit'}), 413
+
+
+def json_object():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise ValueError('Request body must be a JSON object')
+    return data
+
+
+def create_app_server(bind_host, is_docker=False):
+    """Bind the WSGI server before any browser is opened.
+
+    Native runs prefer port 5000, but safely use an OS-selected loopback port
+    when it is occupied. Docker keeps its fixed container port contract.
+    """
+    selected_port = 5000
+    if not is_docker:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            probe.bind((bind_host, selected_port))
+        except OSError:
+            selected_port = 0
+        finally:
+            probe.close()
+    server = make_server(bind_host, selected_port, app, threaded=False)
+    actual_port = int(getattr(server, 'server_port', getattr(server, 'port', selected_port)))
+    return server, actual_port
 
 # ---------------------------------------------------------------------------
 # View Routes
@@ -153,57 +172,9 @@ def index():
     """Renders the dashboard.html template securely from the templates directory"""
     return render_template('dashboard.html')
 
-@app.route('/login', methods=['POST'])
-@limiter.limit("5 per minute")
-def login():
-    username = request.form.get('username')
-    password = request.form.get('password')
-
-    # Input validation/sanitization
-    if not username or not password:
-        return 'Missing username or password', 400
-
-    username = re.sub(r'[^a-zA-Z0-9_]', '', username)
-
-    # Process login
-    user = User(username)
-    login_user(user)
-    return 'Login successful', 200
-
-@app.route('/logout')
-@login_required
-def logout():
-    logout_user()
-    return redirect(url_for('index'))
-
-@app.route('/protected')
-@login_required
-def protected():
-    return 'Protected content', 200
-
-@app.route('/upload', methods=['POST'])
-@limiter.limit("5 per minute")
-def upload_file():
-    if 'file' not in request.files:
-        return 'No file part', 400
-
-    file = request.files['file']
-    if file.filename == '':
-        return 'No selected file', 400
-
-    if file and allowed_file(file.filename):
-        filename = secure_filename(file.filename)
-        file.save(os.path.join(app.config['UPLOAD_FOLDER'], filename))
-        return 'File uploaded successfully', 200
-    else:
-        return 'Invalid file type', 400
-
-def allowed_file(filename):
-    return '.' in filename and \
-           filename.rsplit('.', 1)[1].lower() in {'txt', 'pdf', 'png', 'jpg', 'eml'}
-
 # ---------------------------------------------------------------------------
-# API Routes (CSRF exempted to allow standard fetch requests)
+# API routes use the JSON and same-origin checks in ``before_request``. Flask-
+# WTF's form-token validation is exempted because this UI has no HTML forms.
 # ---------------------------------------------------------------------------
 
 @app.route('/api/analyze', methods=['POST'])
@@ -211,11 +182,13 @@ def allowed_file(filename):
 @csrf.exempt
 def api_analyze():
     try:
-        data = request.get_json(force=True)
+        data = json_object()
         email_content = data.get('email_content', '')
+        if not isinstance(email_content, str) or not email_content.strip():
+            return jsonify({'error': 'email_content must be a non-empty string'}), 400
         
         # Validate input size (prevent DoS)
-        if len(email_content) > 10 * 1024 * 1024:  # 10MB limit
+        if len(email_content.encode('utf-8')) > 10 * 1024 * 1024:
             return jsonify({'error': 'Input size exceeds limit'}), 400
             
         # Sanitize input
@@ -251,7 +224,9 @@ def api_history():
                         'subject': row.get('subject', ''),
                         'from': row.get('from', ''),
                         'body_text': row.get('body_text', '').replace(' [NEWLINE] ', '\n'),
-                        'model_prediction': row.get('model_prediction', ''),
+                        'assessment_prediction': row.get(
+                            'assessment_prediction', row.get('model_prediction', '')
+                        ),
                         'human_verdict': row.get('human_verdict', ''),
                         'defanged_links': defanged_links,
                         'attachments': attachments
@@ -263,27 +238,30 @@ def api_history():
     return jsonify(logs[:30])
 
 @app.route('/api/clear_history', methods=['POST'])
+@limiter.limit("5 per minute")
 @csrf.exempt
 def api_clear_history():
-    if os.path.exists(analyzer.feedback_csv_path):
-        try:
+    try:
+        json_object()
+        current_model_dir = analyzer.model_dir
+        if os.path.exists(analyzer.feedback_csv_path):
             os.remove(analyzer.feedback_csv_path)
-        except Exception:
-            pass
-    if os.path.exists(analyzer.model_path):
-        try:
+        if os.path.exists(analyzer.model_path):
             os.remove(analyzer.model_path)
-        except Exception:
-            pass
-    analyzer.__init__()
-    return jsonify({'status': 'success'})
+        analyzer.__init__(model_dir=current_model_dir)
+        return jsonify({'status': 'success'})
+    except Exception:
+        app.logger.exception('Failed to clear history')
+        return jsonify({'error': 'Could not clear history and reset the model'}), 500
 
 @app.route('/api/delete_log', methods=['POST'])
 @csrf.exempt
 def api_delete_log():
     try:
-        data = request.get_json(force=True)
+        data = json_object()
         timestamp_to_delete = data.get('timestamp', '')
+        if not isinstance(timestamp_to_delete, str) or not timestamp_to_delete or len(timestamp_to_delete) > 100:
+            return jsonify({'error': 'A valid timestamp is required'}), 400
         rows_to_keep = []
         headers = []
         if os.path.exists(analyzer.feedback_csv_path):
@@ -308,22 +286,48 @@ def api_delete_log():
 @csrf.exempt
 def api_feedback():
     try:
-        data = request.get_json(force=True)
+        data = json_object()
         metadata = data.get('metadata', {})
         prediction = data.get('prediction', '')
         confidence = data.get('confidence', 0.0)
         verdict = data.get('verdict', '')
+        valid_labels = {'Safe', 'Spam', 'Malicious'}
+        if not isinstance(metadata, dict):
+            return jsonify({'error': 'metadata must be an object'}), 400
+        if prediction not in valid_labels:
+            return jsonify({'error': 'Invalid prediction label'}), 400
+        if verdict not in valid_labels:
+            return jsonify({'error': 'Invalid verdict label'}), 400
+        try:
+            confidence = float(confidence)
+        except (TypeError, ValueError):
+            return jsonify({'error': 'confidence must be numeric'}), 400
+        if not 0.0 <= confidence <= 1.0:
+            return jsonify({'error': 'confidence must be between 0 and 1'}), 400
+        for field in ('subject', 'from', 'body_text'):
+            if not isinstance(metadata.get(field, ''), str):
+                return jsonify({'error': f'metadata.{field} must be a string'}), 400
+        if not isinstance(metadata.get('defanged_links', []), list):
+            return jsonify({'error': 'metadata.defanged_links must be an array'}), 400
+        if not isinstance(metadata.get('attachments', []), list):
+            return jsonify({'error': 'metadata.attachments must be an array'}), 400
+        if len(metadata.get('defanged_links', [])) > 100 or len(metadata.get('attachments', [])) > 100:
+            return jsonify({'error': 'Feedback contains too many indicators'}), 400
+        if len(metadata.get('subject', '').encode('utf-8')) > 10_000:
+            return jsonify({'error': 'Feedback subject is too large'}), 400
+        if len(metadata.get('from', '').encode('utf-8')) > 10_000:
+            return jsonify({'error': 'Feedback sender is too large'}), 400
+        if len(metadata.get('body_text', '').encode('utf-8')) > 1_000_000:
+            return jsonify({'error': 'Feedback body is too large'}), 400
         
         logged = False
         retrained = False
         
-        if not metadata and not prediction:
+        if verdict != prediction:
+            logged = analyzer.log_feedback(metadata, prediction, confidence, verdict)
+            if not logged:
+                return jsonify({'error': 'Feedback could not be saved'}), 500
             retrained = analyzer.retrain_model()
-        else:
-            if verdict != prediction:
-                logged = analyzer.log_feedback(metadata, prediction, confidence, verdict)
-                if logged:
-                    retrained = analyzer.retrain_model()
         
         return jsonify({
             'status': 'success',
@@ -333,6 +337,19 @@ def api_feedback():
     except Exception as e:
         return jsonify({'error': str(e)}), 400
 
+
+@app.route('/api/retrain', methods=['POST'])
+@limiter.limit("2 per minute")
+@csrf.exempt
+def api_retrain():
+    try:
+        json_object()
+        retrained = analyzer.retrain_model()
+        return jsonify({'status': 'success', 'retrained': bool(retrained)})
+    except Exception:
+        app.logger.exception('Model retraining failed')
+        return jsonify({'error': 'Model retraining failed'}), 500
+
 @app.route('/api/whitelist', methods=['GET'])
 def api_whitelist():
     return jsonify(list(analyzer.whitelisted_domains))
@@ -341,10 +358,17 @@ def api_whitelist():
 @csrf.exempt
 def api_whitelist_add():
     try:
-        data = request.get_json(force=True)
+        data = json_object()
         domain = data.get('domain', '')
+        if not isinstance(domain, str):
+            return jsonify({'error': 'domain must be a string'}), 400
         success = analyzer.add_to_whitelist(domain)
-        return jsonify({'status': 'success' if success else 'failed'})
+        normalized = analyzer._normalize_domain(domain)
+        return jsonify({
+            'status': 'success' if success else 'failed',
+            'domain': normalized,
+            'error': None if success else 'Enter a valid domain such as example.com',
+        }), 200 if success else 400
     except Exception as e:
         return jsonify({'error': str(e)}), 400
 
@@ -352,10 +376,12 @@ def api_whitelist_add():
 @csrf.exempt
 def api_whitelist_delete():
     try:
-        data = request.get_json(force=True)
+        data = json_object()
         domain = data.get('domain', '')
+        if not isinstance(domain, str):
+            return jsonify({'error': 'domain must be a string'}), 400
         success = analyzer.remove_from_whitelist(domain)
-        return jsonify({'status': 'success' if success else 'failed'})
+        return jsonify({'status': 'success' if success else 'failed'}), 200 if success else 404
     except Exception as e:
         return jsonify({'error': str(e)}), 400
 
@@ -363,8 +389,10 @@ def api_whitelist_delete():
 @csrf.exempt
 def api_screenshot():
     try:
-        data = request.get_json(force=True)
+        data = json_object()
         url = data.get('url', '')
+        if not isinstance(url, str) or not url or len(url) > 4_096:
+            return jsonify({'error': 'A valid URL is required'}), 400
         result = analyzer.take_screenshot(url)
         return jsonify(result)
     except Exception as e:
@@ -374,9 +402,9 @@ def api_screenshot():
 @csrf.exempt
 def api_analyze_link():
     try:
-        data = request.get_json(force=True)
+        data = json_object()
         url = data.get('url', '')
-        if not url:
+        if not isinstance(url, str) or not url or len(url) > 4_096:
             return jsonify({'error': 'URL parameter is missing'}), 400
         result = analyzer.trace_link_redirects(url)
         return jsonify(result)
@@ -389,11 +417,14 @@ def api_analyze_link():
 # ---------------------------------------------------------------------------
 
 @app.route('/api/sandbox/start', methods=['POST'])
+@limiter.limit("5 per minute")
 @csrf.exempt
 def api_sandbox_start():
     try:
-        data = request.get_json(force=True)
+        data = json_object()
         url = data.get('url', '')
+        if not isinstance(url, str) or not url or len(url) > 4_096:
+            return jsonify({'error': 'A valid URL is required'}), 400
         result = analyzer.start_sandbox(url)
         return jsonify(result)
     except Exception as e:
@@ -403,9 +434,11 @@ def api_sandbox_start():
 @csrf.exempt
 def api_sandbox_click():
     try:
-        data = request.get_json(force=True)
+        data = json_object()
         x_pct = float(data.get('x_pct', 0))
         y_pct = float(data.get('y_pct', 0))
+        if not (0.0 <= x_pct <= 1.0 and 0.0 <= y_pct <= 1.0):
+            return jsonify({'error': 'Click coordinates must be between 0 and 1'}), 400
         result = analyzer.click_sandbox(x_pct, y_pct)
         return jsonify(result)
     except Exception as e:
@@ -415,8 +448,10 @@ def api_sandbox_click():
 @csrf.exempt
 def api_sandbox_type():
     try:
-        data = request.get_json(force=True)
+        data = json_object()
         text = data.get('text', '')
+        if not isinstance(text, str) or len(text) > 10_000:
+            return jsonify({'error': 'Sandbox text must be a string under 10,000 characters'}), 400
         result = analyzer.type_sandbox(text)
         return jsonify(result)
     except Exception as e:
@@ -426,8 +461,14 @@ def api_sandbox_type():
 @csrf.exempt
 def api_sandbox_key():
     try:
-        data = request.get_json(force=True)
+        data = json_object()
         key = data.get('key', '')
+        allowed_keys = {
+            'Enter', 'Backspace', 'Tab', 'Escape',
+            'Alt+ArrowLeft', 'Alt+ArrowRight'
+        }
+        if key not in allowed_keys:
+            return jsonify({'error': 'Unsupported sandbox key'}), 400
         result = analyzer.key_sandbox(key)
         return jsonify(result)
     except Exception as e:
@@ -437,8 +478,10 @@ def api_sandbox_key():
 @csrf.exempt
 def api_sandbox_navigate():
     try:
-        data = request.get_json(force=True)
+        data = json_object()
         url = data.get('url', '')
+        if not isinstance(url, str) or not url or len(url) > 4_096:
+            return jsonify({'error': 'A valid URL is required'}), 400
         result = analyzer.navigate_sandbox(url)
         return jsonify(result)
     except Exception as e:
@@ -448,6 +491,7 @@ def api_sandbox_navigate():
 @csrf.exempt
 def api_sandbox_stop():
     try:
+        json_object()
         result = analyzer.stop_sandbox()
         return jsonify(result)
     except Exception as e:
@@ -457,31 +501,14 @@ def api_sandbox_stop():
 @csrf.exempt
 def api_sandbox_scroll():
     try:
-        data = request.get_json(force=True)
+        data = json_object()
         direction = data.get('direction', 'down')
+        if direction not in {'up', 'down'}:
+            return jsonify({'error': 'direction must be up or down'}), 400
         result = analyzer.scroll_sandbox(direction)
         return jsonify(result)
     except Exception as e:
         return jsonify({'error': str(e)}), 400
-
-@app.route('/api/shutdown', methods=['POST'])
-@csrf.exempt
-def api_shutdown():
-    # Releases and closes persistent playwrites
-    try:
-        analyzer.stop_sandbox()
-    except Exception:
-        pass
-    
-    # Gracefully shut down the python process
-    print("[*] Dashboard tab closed. Shutting down Email Assessor process...")
-    # Delay termination slightly to allow response dispatch
-    def terminate():
-        time.sleep(0.5)
-        os._exit(0)
-    
-    Timer(0.1, terminate).start()
-    return jsonify({'status': 'shutting_down'})
 
 # ---------------------------------------------------------------------------
 # Execution Entry point
@@ -492,6 +519,7 @@ if __name__ == '__main__':
     import subprocess
     import tempfile
     import glob
+    import shutil
     
     # Event to signal when Playwright Chromium binary is ready
     chromium_installed_event = Event()
@@ -567,7 +595,7 @@ if __name__ == '__main__':
     # Run check in a background thread to prevent delaying server startup
     Thread(target=check_and_install_playwright, daemon=True).start()
 
-    def open_browser():
+    def open_browser(app_port):
         """
         Open the Email Assessor dashboard in its own isolated Chromium window.
         This deliberately bypasses the OS default browser (Brave, Edge, Firefox, etc.)
@@ -610,12 +638,11 @@ if __name__ == '__main__':
                 # 1. Never shares profile data with the user's Edge/Chrome/Brave
                 # 2. Won't try to restore old sessions (prevents infinite tab spawning)
                 # 3. Won't show "set as default browser" prompts
-                user_data_dir = os.path.join(tempfile.gettempdir(), 'email_assessor_chromium_profile')
-                os.makedirs(user_data_dir, exist_ok=True)
-                
-                subprocess.Popen([
+                user_data_dir = tempfile.mkdtemp(prefix='email_assessor_chromium_profile_')
+
+                browser_process = subprocess.Popen([
                     chromium_path,
-                    f'--app=http://127.0.0.1:5000',
+                    f'--app=http://127.0.0.1:{app_port}',
                     f'--user-data-dir={user_data_dir}',
                     '--window-size=1280,900',
                     '--disable-extensions',
@@ -627,6 +654,16 @@ if __name__ == '__main__':
                     '--disable-infobars',
                     '--disable-features=TranslateUI',
                 ])
+
+                # Closing the dedicated app window is an explicit application
+                # exit signal. Monitor that owned process instead of trusting a
+                # web-page unload event, which also fires on harmless refreshes.
+                def stop_after_app_window_closes():
+                    browser_process.wait()
+                    shutil.rmtree(user_data_dir, ignore_errors=True)
+                    os._exit(0)
+
+                Thread(target=stop_after_app_window_closes, daemon=True).start()
                 print("[*] Opened Email Assessor in its own isolated Chromium window.")
                 return
             except Exception as e:
@@ -640,21 +677,24 @@ if __name__ == '__main__':
         print("  [!] browser for session access.")
         print("  ================================================================")
         print("")
-        webbrowser.open('http://127.0.0.1:5000')
-
-    print(f"================================================================")
-    print(f"[*] Email Assessor running securely via Flask at http://127.0.0.1:5000")
-    print(f"[*] Opening in a dedicated Chromium window (not your default browser).")
-    print(f"[*] Close the app window or press Ctrl+C in this terminal to exit.")
-    print(f"================================================================")
-    
-    # Give the background Chromium check a brief moment to run first
-    # and guard against Flask reloader double-firing if debug is enabled
-    if os.environ.get("WERKZEUG_RUN_MAIN") != "true":
-        Timer(1.0, open_browser).start()
+        webbrowser.open(f'http://127.0.0.1:{app_port}')
 
     # Bind to 0.0.0.0 inside Docker to allow port-forwarding, default to 127.0.0.1 for native/EXE runs
     is_docker = os.path.exists('/.dockerenv') or os.environ.get('IS_DOCKER') == 'true'
     bind_host = '0.0.0.0' if is_docker else '127.0.0.1'
-    
-    app.run(host=bind_host, port=5000, debug=False, threaded=False)
+    server, app_port = create_app_server(bind_host, is_docker=is_docker)
+
+    display_host = 'localhost' if is_docker else '127.0.0.1'
+    print(f"================================================================")
+    print(f"[*] Email Assessor running securely at http://{display_host}:{app_port}")
+    print(f"[*] Opening in a dedicated Chromium window (not your default browser).")
+    print(f"[*] Close the app window or press Ctrl+C in this terminal to exit.")
+    print(f"================================================================")
+
+    # The server is already bound, so this window can never be opened against
+    # an unrelated process that happened to own the preferred port.
+    Timer(1.0, open_browser, args=(app_port,)).start()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()

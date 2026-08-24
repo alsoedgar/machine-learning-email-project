@@ -54,14 +54,33 @@ const addWhitelistBtn = document.getElementById('addWhitelistBtn');
 const whitelistList = document.getElementById('whitelistList');
 
 let currentResult = null;
+let activeAnalysisController = null;
+let analysisGeneration = 0;
 
-// Statistics initialized strictly to 0
-let emailsScanned = parseInt(localStorage.getItem('emailsScanned') || '0');
-let blockedThreats = parseInt(localStorage.getItem('blockedThreats') || '0');
+function readLocalCounter(key) {
+    try {
+        const value = Number.parseInt(localStorage.getItem(key) || '0', 10);
+        return Number.isFinite(value) && value >= 0 ? value : 0;
+    } catch (_) {
+        return 0;
+    }
+}
+
+function writeLocalValue(key, value) {
+    try { localStorage.setItem(key, String(value)); } catch (_) {}
+}
+
+function readLocalValue(key) {
+    try { return localStorage.getItem(key); } catch (_) { return null; }
+}
+
+// These counters are intentionally device-local; history and learning remain on disk.
+let emailsScanned = readLocalCounter('emailsScanned');
+let blockedThreats = readLocalCounter('blockedThreats');
 
 // Dark theme initialization and preference memory
 function initTheme() {
-    const isDark = localStorage.getItem('darkMode') === 'enabled';
+    const isDark = readLocalValue('darkMode') === 'enabled';
     if (isDark) {
         document.body.classList.add('dark-theme');
         darkModeToggle.checked = true;
@@ -75,22 +94,17 @@ initTheme();
 darkModeToggle.addEventListener('change', () => {
     if (darkModeToggle.checked) {
         document.body.classList.add('dark-theme');
-        localStorage.setItem('darkMode', 'enabled');
+        writeLocalValue('darkMode', 'enabled');
         showToast("Dark Mode enabled");
     } else {
         document.body.classList.remove('dark-theme');
-        localStorage.setItem('darkMode', 'disabled');
+        writeLocalValue('darkMode', 'disabled');
         showToast("Dark Mode disabled");
     }
 });
 
-// Synchronize and verify backend state if clean
+// Load state without mutating history or learned feedback.
 async function syncStateOnLoad() {
-    if (emailsScanned === 0) {
-        try {
-            await fetch('/api/clear_history', { method: 'POST' });
-        } catch (e) {}
-    }
     updateStatsUI();
     loadWhitelist();
 }
@@ -104,7 +118,7 @@ function updateStatsUI() {
 // XSS Prevention - Safe text escaping helper
 function escapeHtml(str) {
     if (!str) return '';
-    return str.replace(/&/g, '&amp;')
+    return String(str).replace(/&/g, '&amp;')
               .replace(/</g, '&lt;')
               .replace(/>/g, '&gt;')
               .replace(/"/g, '&quot;')
@@ -131,6 +145,17 @@ function switchTab(tabName) {
     historyTabContent.classList.add('tab-hidden');
     settingsTabContent.classList.add('tab-hidden');
 
+    const tabMap = {
+        assess: [tabAssess, assessTabContent],
+        history: [tabHistory, historyTabContent],
+        settings: [tabSettings, settingsTabContent]
+    };
+    Object.entries(tabMap).forEach(([name, [button, panel]]) => {
+        const selected = name === tabName;
+        button.setAttribute('aria-selected', String(selected));
+        panel.setAttribute('aria-hidden', String(!selected));
+    });
+
     if (tabName === 'assess') {
         tabAssess.classList.add('active');
         assessTabContent.classList.remove('tab-hidden');
@@ -151,6 +176,13 @@ function switchResultsTab(tabName) {
     document.getElementById('btnResTabForensics').classList.remove('active');
     document.getElementById('btnResTabOrigin').classList.remove('active');
     document.getElementById('btnResTabLinks').classList.remove('active');
+
+    const resultButtons = [
+        document.getElementById('btnResTabForensics'),
+        document.getElementById('btnResTabOrigin'),
+        document.getElementById('btnResTabLinks')
+    ];
+    resultButtons.forEach(button => button.setAttribute('aria-selected', 'false'));
     
     document.getElementById('btnResTabForensics').style.background = 'transparent';
     document.getElementById('btnResTabOrigin').style.background = 'transparent';
@@ -167,7 +199,10 @@ function switchResultsTab(tabName) {
     // Hide all panels
     panels.forEach(id => {
         const el = document.getElementById(id);
-        if (el) el.style.display = 'none';
+        if (el) {
+            el.style.display = 'none';
+            el.setAttribute('aria-hidden', 'true');
+        }
     });
 
     // Activate selected
@@ -184,13 +219,17 @@ function switchResultsTab(tabName) {
     const btn = document.getElementById(btnId);
     if (btn) {
         btn.classList.add('active');
+        btn.setAttribute('aria-selected', 'true');
         btn.style.background = 'var(--card-bg)';
         btn.style.fontWeight = '600';
         btn.style.color = 'var(--text-main)';
     }
 
     const panel = document.getElementById(panelId);
-    if (panel) panel.style.display = 'block';
+    if (panel) {
+        panel.style.display = 'block';
+        panel.setAttribute('aria-hidden', 'false');
+    }
 }
 
 document.getElementById('btnResTabForensics').addEventListener('click', () => switchResultsTab('forensics'));
@@ -202,11 +241,18 @@ uploadBtn.addEventListener('click', () => fileInput.click());
 fileInput.addEventListener('change', (e) => {
     const file = e.target.files[0];
     if (file) {
+        if (file.size > 10 * 1024 * 1024) {
+            showToast('Email file must be 10 MB or smaller');
+            fileInput.value = '';
+            return;
+        }
         const reader = new FileReader();
         reader.onload = function(evt) {
             emailInput.value = evt.target.result;
             showToast(`Loaded ${file.name}`);
+            fileInput.value = '';
         };
+        reader.onerror = () => showToast('Could not read that file');
         reader.readAsText(file);
     }
 });
@@ -222,25 +268,31 @@ assessBtn.addEventListener('click', async () => {
 });
 
 async function analyzeEmailText(rawContent, incrementStats = true) {
+    if (activeAnalysisController) activeAnalysisController.abort();
+    activeAnalysisController = new AbortController();
+    const generation = ++analysisGeneration;
     assessBtn.textContent = "Scanning...";
     assessBtn.disabled = true;
+    assessBtn.setAttribute('aria-busy', 'true');
 
     try {
         const response = await fetch('/api/analyze', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email_content: rawContent })
+            body: JSON.stringify({ email_content: rawContent }),
+            signal: activeAnalysisController.signal
         });
 
-        if (!response.ok) throw new Error("Analysis failed");
-        const result = await response.json();
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(result.error || "Analysis failed");
+        if (generation !== analysisGeneration) return;
         
         if (incrementStats) {
             emailsScanned++;
-            localStorage.setItem('emailsScanned', emailsScanned);
+            writeLocalValue('emailsScanned', emailsScanned);
             if (result.assessment === "POTENTIAL PHISHING") {
                 blockedThreats++;
-                localStorage.setItem('blockedThreats', blockedThreats);
+                writeLocalValue('blockedThreats', blockedThreats);
             }
             updateStatsUI();
         }
@@ -252,17 +304,20 @@ async function analyzeEmailText(rawContent, incrementStats = true) {
             resultsCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         }, 100);
     } catch (err) {
-        showToast(err.message);
+        if (err.name !== 'AbortError') showToast(err.message);
     } finally {
-        assessBtn.innerHTML = "Assess Safety";
-        assessBtn.disabled = false;
+        if (generation === analysisGeneration) {
+            assessBtn.textContent = "Assess Safety";
+            assessBtn.disabled = false;
+            assessBtn.removeAttribute('aria-busy');
+        }
     }
 }
 
 // Dynamic Forensic Summary generator
 function generateForensicSummary(result) {
-    if (result.assessment === "LIKELY SAFE") {
-        return "No significant indicators of compromise (IoCs) were identified. The sender domain matches link sources and the Naive Bayes ML classifier predicts the content is safe with high confidence.";
+    if (result.assessment === "SAFE") {
+        return "No high-confidence compromise indicators were identified. The local TF-IDF text model and metadata checks currently assess this message as likely safe; verify unusual requests through a trusted channel.";
     }
     
     let summaryParts = [];
@@ -275,7 +330,7 @@ function generateForensicSummary(result) {
     if (result.heuristics.flags.display_text_mismatch) {
         summaryParts.push("links disguised using mismatched anchor text");
     }
-    if (result.heuristics.flags.has_urgency) {
+    if (result.heuristics.flags.urgency_detected) {
         summaryParts.push("urgent action cues in the text");
     }
     if (result.ml.prediction === "Malicious") {
@@ -296,8 +351,8 @@ function generateForensicSummary(result) {
 function formatMarkdown(text) {
     if (!text) return '';
     
-    // Normalize all line endings (crucial to resolve OS mismatches and carriage returns)
-    let html = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    // Escape email-derived content first, then add only the tiny markup allowlist.
+    let html = escapeHtml(String(text)).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     
     // Render Headings (### Title)
     html = html.replace(/^###[ \t]+(.*?)$/gm, '<h4>$1</h4>');
@@ -323,15 +378,25 @@ function formatMarkdown(text) {
 // Display Forensics
 function displayForensics(result) {
     currentResult = result;
+    const reviewInteractive = document.getElementById('reviewInteractive');
+    const reviewStatus = document.getElementById('reviewStatus');
+    if (reviewInteractive && reviewStatus) {
+        reviewInteractive.style.display = 'block';
+        reviewStatus.style.display = 'none';
+    }
     scanPlaceholder.style.display = 'none';
     resultsCard.style.display = 'flex';
     document.getElementById('techIndicatorsCard').style.display = 'block';
     document.getElementById('forensicCard').style.display = 'flex';
 
-    const malScore = result.ml.score;
-    const safetyScore = Math.round((1.0 - malScore) * 100);
+    const riskScore = Math.max(0, Math.min(1, Number(result.risk_score ?? result.ml.score ?? 0)));
+    const safetyScore = Math.round((1.0 - riskScore) * 100);
     
     scoreNumber.textContent = safetyScore;
+    const safetyGauge = document.getElementById('safetyGauge');
+    if (safetyGauge) {
+        safetyGauge.setAttribute('aria-label', `Safety score: ${safetyScore} out of 100`);
+    }
     
     const circumference = 251.2;
     const offset = circumference - (safetyScore / 100) * circumference;
@@ -364,11 +429,17 @@ function displayForensics(result) {
     const senderItem = document.createElement('div');
     senderItem.className = 'finding-item';
     const isMismatch = result.heuristics.flags.domain_mismatch;
+    const hasLinks = result.heuristics.defanged_links.length > 0;
+    const senderFinding = isMismatch
+        ? 'Sender domain mismatch with links!'
+        : (hasLinks
+            ? 'No sender/link mismatch detected.'
+            : 'No destination links were available for sender-domain comparison.');
     senderItem.innerHTML = `
         <span class="finding-icon">${isMismatch ? '🔴' : '🟢'}</span>
         <div>
             <span class="finding-title">Check sender address</span>
-            <div class="finding-text">${escapeHtml(isMismatch ? 'Sender domain mismatch with links!' : 'Sender domain matches link sources.')}</div>
+            <div class="finding-text">${escapeHtml(senderFinding)}</div>
         </div>
     `;
     findingsList.appendChild(senderItem);
@@ -380,12 +451,11 @@ function displayForensics(result) {
         <span class="finding-icon">${hasFake ? '🔴' : '🟢'}</span>
         <div>
             <span class="finding-title">Domain Verification</span>
-            <div class="finding-text">${escapeHtml(hasFake ? 'Suspicious lookalike or non-existent domains detected!' : 'All domains appear active and legitimate.')}</div>
+            <div class="finding-text">${escapeHtml(hasFake ? 'Suspicious lookalike or unresolved domains detected!' : 'No lookalike or unresolved-domain signal detected.')}</div>
         </div>
     `;
     findingsList.appendChild(fakeDomainItem);
 
-    const hasLinks = result.heuristics.defanged_links.length > 0;
     const linkItem = document.createElement('div');
     linkItem.className = 'finding-item';
     let linkText = 'No hyperlinks found in body.';
@@ -440,7 +510,10 @@ function displayForensics(result) {
             document.getElementById('originISP').textContent = result.origin.isp || 'Unknown ISP';
             
             const vpnEl = document.getElementById('originVPN');
-            if (result.origin.is_vpn) {
+            if (!result.origin.vpn_checked) {
+                vpnEl.textContent = 'Not checked';
+                vpnEl.style.color = 'var(--text-muted)';
+            } else if (result.origin.is_vpn) {
                 vpnEl.textContent = 'Yes (VPN/Proxy Detected)';
                 vpnEl.style.color = 'var(--threat-color)';
             } else {
@@ -449,7 +522,10 @@ function displayForensics(result) {
             }
             
             const hostingEl = document.getElementById('originHosting');
-            if (result.origin.is_hosting) {
+            if (!result.origin.hosting_checked) {
+                hostingEl.textContent = 'Not checked';
+                hostingEl.style.color = 'var(--text-muted)';
+            } else if (result.origin.is_hosting) {
                 hostingEl.textContent = 'Yes (Hosting Server)';
                 hostingEl.style.color = 'var(--warning-color)';
             } else {
@@ -467,36 +543,20 @@ function displayForensics(result) {
             }
             
             const originWarningEl = document.getElementById('originWarning');
-            const hasGeoAnomaly = result.metadata_features && result.metadata_features.origin_network_anomaly > 0;
             const hasBrandMismatch = result.metadata_features && result.metadata_features.display_brand_mismatch > 0;
-            
-            if (hasGeoAnomaly) {
-                originWarningEl.style.display = 'block';
-                originWarningEl.style.backgroundColor = 'var(--threat-bg)';
-                originWarningEl.style.color = 'var(--threat-color)';
-                originWarningEl.style.border = '1px solid rgba(229, 62, 62, 0.2)';
-                
-                let warningText = '🚨 CRITICAL: ';
-                if (result.origin.is_vpn) {
-                    warningText += 'Anonymous VPN/Proxy origin';
-                } else if (result.origin.is_hosting) {
-                    warningText += 'Automated hosting datacenter origin';
-                } else {
-                    warningText += 'Route originates from high-risk subnet (Nigeria)';
-                }
-                originWarningEl.textContent = warningText;
-            } else if (hasBrandMismatch) {
+             
+            if (hasBrandMismatch) {
                 originWarningEl.style.display = 'block';
                 originWarningEl.style.backgroundColor = 'var(--warning-bg)';
                 originWarningEl.style.color = 'var(--warning-color)';
                 originWarningEl.style.border = '1px solid rgba(221, 107, 32, 0.2)';
                 originWarningEl.textContent = '⚠️ SUSPICIOUS: Brand spoofing domain mismatch';
-            } else if (result.origin.is_google_relay) {
+            } else if (result.origin.ip && !String(result.origin.ip).startsWith('Unknown')) {
                 originWarningEl.style.display = 'block';
-                originWarningEl.style.backgroundColor = 'rgba(66, 153, 225, 0.15)';
-                originWarningEl.style.color = '#2b6cb0';
-                originWarningEl.style.border = '1px solid rgba(66, 153, 225, 0.3)';
-                originWarningEl.textContent = 'ℹ️ Note: Gmail hides client IPs to protect privacy. Location represents a Google relay server, not the sender.';
+                originWarningEl.style.backgroundColor = 'var(--primary-light)';
+                originWarningEl.style.color = 'var(--primary)';
+                originWarningEl.style.border = '1px solid var(--border-light)';
+                originWarningEl.textContent = 'Routing header only: no geographic, VPN, hosting, or ISP lookup was performed.';
             } else {
                 originWarningEl.style.display = 'none';
             }
@@ -712,23 +772,28 @@ function annotateText(text, result) {
         isTruncated = true;
     }
     
-    let escaped = escapeHtml(workingText);
-    
+    const annotations = [];
     const links = result.heuristics.defanged_links || [];
     links.forEach(l => {
-        const originalUrl = l.original;
+        const originalUrl = String(l.original || '');
+        if (!originalUrl) return;
         const defangedUrl = l.defanged;
         let annotation = `Defanged URL: ${defangedUrl}`;
         if (l.anchor) {
             annotation += ` | Display text: "${l.anchor}"`;
         }
-        
-        const escapedRegexUrl = originalUrl.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
-        const regex = new RegExp(escapedRegexUrl, 'g');
-        
-        escaped = escaped.replace(regex, (match) => {
-            return `<span class="suspicious-highlight high-risk" data-annotation="${escapeHtml(annotation)}">${match}</span>`;
-        });
+
+        let start = 0;
+        while ((start = workingText.indexOf(originalUrl, start)) !== -1) {
+            annotations.push({
+                start,
+                end: start + originalUrl.length,
+                priority: 0,
+                className: 'suspicious-highlight high-risk',
+                annotation,
+            });
+            start += originalUrl.length;
+        }
     });
 
     const urgencyPhrases = [
@@ -739,11 +804,36 @@ function annotateText(text, result) {
     ];
     
     urgencyPhrases.forEach(kw => {
-        const regex = new RegExp(`\\b(${kw})\\b`, 'gi');
-        escaped = escaped.replace(regex, (match) => {
-            return `<span class="suspicious-highlight" data-annotation="Urgency indicator: '${match}'">${match}</span>`;
-        });
+        const escapedKeyword = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const regex = new RegExp(`\\b${escapedKeyword}\\b`, 'gi');
+        let match;
+        while ((match = regex.exec(workingText)) !== null) {
+            annotations.push({
+                start: match.index,
+                end: match.index + match[0].length,
+                priority: 1,
+                className: 'suspicious-highlight',
+                annotation: `Urgency indicator: '${match[0]}'`,
+            });
+        }
     });
+
+    annotations.sort((a, b) =>
+        a.start - b.start || a.priority - b.priority || (b.end - b.start) - (a.end - a.start)
+    );
+
+    let cursor = 0;
+    let escaped = '';
+    annotations.forEach(item => {
+        if (item.start < cursor) return;
+        escaped += escapeHtml(workingText.slice(cursor, item.start));
+        const label = escapeHtml(item.annotation);
+        escaped += `<span class="${item.className}" tabindex="0" role="button" ` +
+            `data-annotation="${label}" aria-label="${label}">` +
+            `${escapeHtml(workingText.slice(item.start, item.end))}</span>`;
+        cursor = item.end;
+    });
+    escaped += escapeHtml(workingText.slice(cursor));
 
     if (isTruncated) {
         escaped += `\n\n<div style="padding: 0.5rem; background: var(--warning-bg); color: var(--warning-color); border-radius: 4px; font-size: 0.72rem; font-weight: 600; text-align: center; border: 1px dashed var(--warning-color);">[Display truncated to first 10,000 characters to prevent browser lag]</div>`;
@@ -755,24 +845,65 @@ function annotateText(text, result) {
 // Absolute global tooltip mouse tracking logic
 function setupTooltipListeners() {
     const highlights = forensicBody.querySelectorAll('.suspicious-highlight');
-    
+
+    const positionTooltip = (el) => {
+        const rect = el.getBoundingClientRect();
+        const left = Math.max(8, Math.min(
+            window.scrollX + rect.left + rect.width / 2 - globalTooltip.offsetWidth / 2,
+            window.scrollX + document.documentElement.clientWidth - globalTooltip.offsetWidth - 8
+        ));
+        const top = Math.max(
+            window.scrollY + 8,
+            window.scrollY + rect.top - globalTooltip.offsetHeight - 10
+        );
+        globalTooltip.style.left = `${left}px`;
+        globalTooltip.style.top = `${top}px`;
+    };
+    const showAnnotation = (el) => {
+        globalTooltip.textContent = el.getAttribute('data-annotation');
+        globalTooltip.style.display = 'block';
+        positionTooltip(el);
+    };
+    const hideAnnotation = () => {
+        globalTooltip.style.display = 'none';
+    };
+
     highlights.forEach(el => {
-        el.addEventListener('mouseenter', (e) => {
-            globalTooltip.textContent = el.getAttribute('data-annotation');
-            globalTooltip.style.display = 'block';
-        });
+        if (el.dataset.annotationBound) return;
+        el.dataset.annotationBound = 'true';
+        el.addEventListener('mouseenter', () => showAnnotation(el));
         
         el.addEventListener('mousemove', (e) => {
             const tooltipHeight = globalTooltip.offsetHeight;
             const tooltipWidth = globalTooltip.offsetWidth;
             globalTooltip.style.top = (e.pageY - tooltipHeight - 12) + 'px';
-            globalTooltip.style.left = (e.pageX - tooltipWidth / 2) + 'px';
+            globalTooltip.style.left = Math.max(8, e.pageX - tooltipWidth / 2) + 'px';
         });
-        
-        el.addEventListener('mouseleave', () => {
-            globalTooltip.style.display = 'none';
+        el.addEventListener('mouseleave', hideAnnotation);
+        el.addEventListener('focus', () => showAnnotation(el));
+        el.addEventListener('blur', hideAnnotation);
+        el.addEventListener('click', (e) => {
+            e.stopPropagation();
+            el.focus();
+            showAnnotation(el);
+        });
+        el.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                showAnnotation(el);
+            } else if (e.key === 'Escape') {
+                hideAnnotation();
+                el.blur();
+            }
         });
     });
+
+    if (!globalTooltip.dataset.dismissBound) {
+        document.addEventListener('pointerdown', (e) => {
+            if (!e.target.closest('.suspicious-highlight')) hideAnnotation();
+        });
+        globalTooltip.dataset.dismissBound = 'true';
+    }
 }
 
 // Approve / Reject / Spam Verdict Actions
@@ -782,6 +913,8 @@ rejectBtn.addEventListener('click', () => submitVerdict('Malicious'));
 
 async function submitVerdict(verdict) {
     if (!currentResult) return;
+    const submittedResult = currentResult;
+    const submittedGeneration = analysisGeneration;
 
     // Show feedback status banner immediately
     const reviewInteractive = document.getElementById('reviewInteractive');
@@ -807,14 +940,25 @@ async function submitVerdict(verdict) {
         }
     }
 
+    const assessmentLabel = submittedResult.assessment === 'POTENTIAL PHISHING'
+        ? 'Malicious'
+        : (submittedResult.assessment === 'SPAM DETECTED' ? 'Spam' : 'Safe');
+    const assessmentConfidence = submittedResult.assessment_basis === 'security_rules'
+        ? (assessmentLabel === 'Safe'
+            ? 1 - Number(submittedResult.risk_score || 0)
+            : Number(submittedResult.risk_score || 0))
+        : Number(submittedResult.ml.probabilities?.[assessmentLabel] ?? submittedResult.ml.confidence);
+
     const payload = {
         metadata: {
-            ...currentResult.metadata,
-            defanged_links: currentResult.heuristics.defanged_links,
-            attachments: currentResult.attachments
+            subject: submittedResult.metadata.subject,
+            from: submittedResult.metadata.from,
+            body_text: submittedResult.metadata.analysis_text || submittedResult.metadata.body_text,
+            defanged_links: submittedResult.heuristics.defanged_links,
+            attachments: submittedResult.attachments
         },
-        prediction: currentResult.ml.prediction,
-        confidence: currentResult.ml.confidence,
+        prediction: assessmentLabel,
+        confidence: Math.max(0, Math.min(1, assessmentConfidence)),
         verdict: verdict
     };
 
@@ -835,10 +979,11 @@ async function submitVerdict(verdict) {
                 showToast("Discrepancy logged to feedback_log.csv");
             }
         } else {
-            showToast("Verdict logged. Model predictions match!");
+            showToast("Verdict matches the assessment; no retraining was needed.");
         }
 
         setTimeout(() => {
+            if (currentResult !== submittedResult || analysisGeneration !== submittedGeneration) return;
             emailInput.value = '';
             resultsCard.style.display = 'none';
             document.getElementById('techIndicatorsCard').style.display = 'none';
@@ -868,11 +1013,13 @@ retrainBtn.addEventListener('click', async () => {
     retrainBtn.disabled = true;
     retrainBtn.textContent = "Retraining Model...";
     try {
-        await fetch('/api/feedback', {
+        const response = await fetch('/api/retrain', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ metadata: {}, prediction: '', confidence: 0.0, verdict: '' })
+            body: '{}'
         });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || !data.retrained) throw new Error(data.error || 'Retraining failed');
         showToast("Classifier weights successfully updated from local log.");
     } catch (e) {
         showToast("Retraining failed.");
@@ -882,28 +1029,26 @@ retrainBtn.addEventListener('click', async () => {
     }
 });
 
-resetStatsBtn.addEventListener('click', async () => {
+resetStatsBtn.addEventListener('click', () => {
     emailsScanned = 0;
     blockedThreats = 0;
-    localStorage.setItem('emailsScanned', 0);
-    localStorage.setItem('blockedThreats', 0);
+    writeLocalValue('emailsScanned', 0);
+    writeLocalValue('blockedThreats', 0);
     updateStatsUI();
-    
-    try {
-        await fetch('/api/clear_history', { method: 'POST' });
-        showToast("Scanned stats and local history log cleared.");
-    } catch (e) {
-        showToast("Stats cleared locally, backend reset failed.");
-    }
+    showToast("This device's scanned stats were cleared.");
 });
 
 // Clear All Logs link handler
 clearAllLogsBtn.addEventListener('click', async () => {
-    if (confirm("Are you sure you want to clear all history logs?")) {
+    if (confirm("Clear all feedback history and reset the classifier to its bundled training data?")) {
         try {
-            const response = await fetch('/api/clear_history', { method: 'POST' });
+            const response = await fetch('/api/clear_history', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: '{}'
+            });
             if (!response.ok) throw new Error();
-            showToast("All analyst logs cleared successfully.");
+            showToast("Feedback history cleared and model reset.");
             loadHistoryTable();
         } catch (e) {
             showToast("Clear logs failed.");
@@ -969,10 +1114,10 @@ async function loadHistoryTable() {
             
             let indicatorsHtml = "";
             if (linksCount > 0) {
-                indicatorsHtml += `<span class="indicator-chip" style="background: rgba(66, 153, 225, 0.15); color: #3182ce; padding: 0.15rem 0.4rem; border-radius: 4px; font-weight: 600; font-size: 0.7rem; margin-right: 0.25rem; white-space: nowrap;">🔗 ${linksCount} link${linksCount > 1 ? 's' : ''}</span>`;
+                indicatorsHtml += `<span class="indicator-chip" style="background: var(--primary-light); color: var(--primary); padding: 0.15rem 0.4rem; border-radius: 4px; font-weight: 600; font-size: 0.7rem; margin-right: 0.25rem; white-space: nowrap;">🔗 ${linksCount} link${linksCount > 1 ? 's' : ''}</span>`;
             }
             if (attsCount > 0) {
-                indicatorsHtml += `<span class="indicator-chip" style="background: rgba(236, 201, 75, 0.15); color: #d69e2e; padding: 0.15rem 0.4rem; border-radius: 4px; font-weight: 600; font-size: 0.7rem; white-space: nowrap;">📎 ${attsCount} file${attsCount > 1 ? 's' : ''}</span>`;
+                indicatorsHtml += `<span class="indicator-chip" style="background: var(--warning-bg); color: var(--warning-color); padding: 0.15rem 0.4rem; border-radius: 4px; font-weight: 600; font-size: 0.7rem; white-space: nowrap;">📎 ${attsCount} file${attsCount > 1 ? 's' : ''}</span>`;
             }
             if (indicatorsHtml === "") {
                 indicatorsHtml = '<span style="color: var(--text-muted); font-size: 0.75rem;">None</span>';
@@ -987,7 +1132,11 @@ async function loadHistoryTable() {
             }
             if (attsCount > 0) {
                 if (iocTooltip) iocTooltip += "\n\n";
-                iocTooltip += "Attachments:\n" + log.attachments.map(a => "- " + a.filename + " (SHA-256: " + a.sha256.substring(0, 12) + "...)").join("\n");
+                iocTooltip += "Attachments:\n" + log.attachments.map(a => {
+                    const name = a.filename || a.filename_hash || 'attachment';
+                    const hash = String(a.sha256 || '').substring(0, 12);
+                    return `- ${name}${hash ? ` (SHA-256: ${hash}...)` : ''}`;
+                }).join("\n");
             }
             if (iocTooltip) {
                 tdIndicators.title = iocTooltip;
@@ -998,14 +1147,35 @@ async function loadHistoryTable() {
             const tdVerdict = document.createElement('td');
             tdVerdict.textContent = log.human_verdict;
             tdVerdict.style.fontWeight = '600';
-            tdVerdict.style.color = log.human_verdict === 'Malicious' ? 'var(--threat-color)' : 'var(--safe-color)';
+            tdVerdict.style.color = log.human_verdict === 'Malicious'
+                ? 'var(--threat-color)'
+                : (log.human_verdict === 'Spam' ? 'var(--warning-color)' : 'var(--safe-color)');
             
             const tdAction = document.createElement('td');
-            tdAction.style.textAlign = 'center';
+            tdAction.style.display = 'flex';
+            tdAction.style.alignItems = 'center';
+            tdAction.style.justifyContent = 'center';
+            tdAction.style.gap = '0.35rem';
+
+            const loadHistoryLog = () => {
+                const rawEmail = `From: ${log.from}\nSubject: ${log.subject}\n\n${log.body_text}`;
+                emailInput.value = rawEmail;
+                switchTab('assess');
+                analyzeEmailText(rawEmail, false);
+                showToast("Loaded email from history log");
+            };
+
+            const btnLoad = document.createElement('button');
+            btnLoad.type = 'button';
+            btnLoad.className = 'btn-history-load';
+            btnLoad.textContent = 'Load';
+            btnLoad.setAttribute('aria-label', `Load log entry for ${log.subject || 'untitled message'}`);
+            btnLoad.addEventListener('click', loadHistoryLog);
             
             const btnDelete = document.createElement('button');
             btnDelete.className = 'btn-delete-row';
             btnDelete.title = 'Delete this entry';
+            btnDelete.setAttribute('aria-label', `Delete log entry for ${log.subject || 'untitled message'}`);
             btnDelete.innerHTML = `
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
                     <polyline points="3 6 5 6 21 6"/>
@@ -1033,7 +1203,7 @@ async function loadHistoryTable() {
                 }
             });
             
-            tdAction.appendChild(btnDelete);
+            tdAction.append(btnLoad, btnDelete);
             
             tr.appendChild(tdDate);
             tr.appendChild(tdSender);
@@ -1042,33 +1212,13 @@ async function loadHistoryTable() {
             tr.appendChild(tdVerdict);
             tr.appendChild(tdAction);
             
-            // Add safe tabindex and keyboard listeners to log table rows so keyboard users can navigate table logs
-            tr.tabIndex = 0;
-            tr.setAttribute('role', 'link');
-            tr.setAttribute('aria-label', `Log entry for subject: ${log.subject}`);
-            tr.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    tr.click();
-                }
-            });
-            
-            // Clicking log row reloads and switches tab to Assess
-            tr.addEventListener('click', () => {
-                const rawEmail = `From: ${log.from}\nSubject: ${log.subject}\n\n${log.body_text}`;
-                emailInput.value = rawEmail;
-                switchTab('assess');
-                analyzeEmailText(rawEmail, false);
-                showToast("Loaded email from history log");
-            });
-            
             historyTableBody.appendChild(tr);
         });
         
         // Re-initialize custom triggers inside history table
         initSafeFocus();
     } catch (err) {
-        historyTableBody.innerHTML = '<tr><td colspan="6" style="text-align: color; var(--threat-color);">Failed to load feedback log file.</td></tr>';
+        historyTableBody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: var(--threat-color);">Failed to load feedback log file.</td></tr>';
     }
 }
 
@@ -1123,10 +1273,16 @@ async function loadWhitelist() {
         list.sort().forEach(domain => {
             const tag = document.createElement('div');
             tag.className = 'whitelist-tag';
-            tag.innerHTML = `
-                <span>${escapeHtml(domain)}</span>
-                <span class="whitelist-tag-remove" data-domain="${escapeHtml(domain)}">×</span>
-            `;
+            const label = document.createElement('span');
+            label.textContent = domain;
+            const removeButton = document.createElement('button');
+            removeButton.type = 'button';
+            removeButton.className = 'whitelist-tag-remove';
+            removeButton.dataset.domain = domain;
+            removeButton.setAttribute('aria-label', `Remove ${domain} from whitelist`);
+            removeButton.textContent = '×';
+            removeButton.addEventListener('click', () => deleteWhitelistDomain(domain));
+            tag.append(label, removeButton);
             whitelistList.appendChild(tag);
         });
         
@@ -1138,16 +1294,9 @@ async function loadWhitelist() {
 }
 
 async function addWhitelistDomain(domain) {
-    domain = domain.trim().toLowerCase();
+    domain = domain.trim();
     if (!domain) return;
-    
-    // Validate domain name format
-    const domainRegex = /^[a-z0-9]+([\-\.]{1}[a-z0-9]+)*\.[a-z]{2,10}$/;
-    if (!domainRegex.test(domain)) {
-        showToast("Invalid domain format (e.g. outlook.com)");
-        return;
-    }
-    
+
     try {
         const res = await fetch('/api/whitelist/add', {
             method: 'POST',
@@ -1155,12 +1304,12 @@ async function addWhitelistDomain(domain) {
             body: JSON.stringify({ domain })
         });
         const data = await res.json();
-        if (data.status === 'success') {
-            showToast(`Whitelisted ${domain}`);
+        if (res.ok && data.status === 'success') {
+            showToast(`Whitelisted ${data.domain || domain}`);
             whitelistInput.value = '';
             loadWhitelist();
         } else {
-            showToast("Failed to whitelist domain");
+            showToast(data.error || "Invalid domain format (e.g. example.com)");
         }
     } catch (err) {
         showToast(err.message);
@@ -1205,6 +1354,8 @@ const visualSandboxContainer = document.getElementById('visualSandboxContainer')
 const visualSandboxIframe = document.getElementById('visualSandboxIframe');
 
 btnViewAnnotated.addEventListener('click', () => {
+    btnViewAnnotated.setAttribute('aria-selected', 'true');
+    btnViewVisual.setAttribute('aria-selected', 'false');
     btnViewAnnotated.style.backgroundColor = 'var(--card-bg)';
     btnViewAnnotated.style.fontWeight = '600';
     btnViewAnnotated.style.color = 'var(--text-main)';
@@ -1214,10 +1365,14 @@ btnViewAnnotated.addEventListener('click', () => {
     btnViewVisual.style.color = 'var(--text-muted)';
     
     forensicBodyEl.style.display = 'block';
+    forensicBodyEl.setAttribute('aria-hidden', 'false');
     visualSandboxContainer.style.display = 'none';
+    visualSandboxContainer.setAttribute('aria-hidden', 'true');
 });
 
 btnViewVisual.addEventListener('click', () => {
+    btnViewVisual.setAttribute('aria-selected', 'true');
+    btnViewAnnotated.setAttribute('aria-selected', 'false');
     btnViewVisual.style.backgroundColor = 'var(--card-bg)';
     btnViewVisual.style.fontWeight = '600';
     btnViewVisual.style.color = 'var(--text-main)';
@@ -1227,10 +1382,12 @@ btnViewVisual.addEventListener('click', () => {
     btnViewAnnotated.style.color = 'var(--text-muted)';
     
     forensicBodyEl.style.display = 'none';
+    forensicBodyEl.setAttribute('aria-hidden', 'true');
     visualSandboxContainer.style.display = 'block';
+    visualSandboxContainer.setAttribute('aria-hidden', 'false');
 });
 
-// Update displayForensics to load Iframe content and run background link redirects tracing
+// Update displayForensics with an inert email preview and opt-in link tracing.
 const originalDisplayForensics = displayForensics;
 displayForensics = function(result) {
     originalDisplayForensics(result);
@@ -1242,7 +1399,11 @@ displayForensics = function(result) {
     const bodyHtml = result.metadata.body_html || '';
     const bodyText = result.metadata.body_text || '';
     if (bodyHtml) {
-        visualSandboxIframe.srcdoc = bodyHtml;
+        visualSandboxIframe.srcdoc = `
+            <!DOCTYPE html>
+            <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:">
+            <meta name="referrer" content="no-referrer">
+            ${bodyHtml}`;
     } else {
         const escaped = escapeHtml(bodyText).replace(/\n/g, '<br>');
         visualSandboxIframe.srcdoc = `
@@ -1268,7 +1429,8 @@ displayForensics = function(result) {
         `;
     }
 
-    // Trigger background link tracing and render traced screenshots
+    // Render the same preview cards without contacting any destination. Tracing
+    // starts only after the analyst explicitly selects a link.
     const tracedLinksGrid = document.getElementById('tracedLinksGrid');
     
     if (tracedLinksGrid) {
@@ -1281,7 +1443,7 @@ displayForensics = function(result) {
                     No links detected in this email.
                 </div>`;
         } else {
-            links.forEach((l, idx) => {
+            links.slice(0, 20).forEach((l, idx) => {
                 const card = document.createElement('div');
                 card.className = 'traced-link-preview-card';
                 card.innerHTML = `
@@ -1290,12 +1452,12 @@ displayForensics = function(result) {
                         <div class="traced-link-source-url" title="${escapeHtml(l.defanged)}">
                             Source: <span>${escapeHtml(l.defanged)}</span>
                         </div>
-                        <div class="traced-link-loading-status" id="trace-status-${idx}">
-                            <div class="sandbox-spinner" style="width: 10px; height: 10px; border-width: 1.5px; display: inline-block; vertical-align: middle; margin-right: 0.35rem;"></div>
-                            <span style="font-size: 0.72rem; color: var(--text-muted);">Launching sandbox to trace redirects...</span>
+                        <div class="traced-link-loading-status">
+                            <span style="font-size: 0.72rem; color: var(--text-muted);">No network request has been made.</span>
                         </div>
+                        <button type="button" class="btn-preview-link trace-card-btn" style="margin:0;align-self:flex-start;">Trace redirects</button>
                     </div>
-                    <div class="traced-link-image-col" id="trace-thumb-container-${idx}">
+                    <div class="traced-link-image-col">
                         <div class="traced-link-thumb-placeholder">
                             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color: var(--text-muted); opacity: 0.4;">
                                 <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
@@ -1306,22 +1468,29 @@ displayForensics = function(result) {
                     </div>
                 `;
                 tracedLinksGrid.appendChild(card);
-                
-                // Dispatch asynchronous redirect tracer request
-                fetch('/api/analyze-link', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ url: l.original })
-                })
-                .then(res => res.json())
-                .then(data => {
-                    const statusEl = document.getElementById(`trace-status-${idx}`);
-                    const thumbEl = document.getElementById(`trace-thumb-container-${idx}`);
-                    
-                    if (data.status === 'success') {
+                const statusEl = card.querySelector('.traced-link-loading-status');
+                const thumbEl = card.querySelector('.traced-link-image-col');
+                const traceButton = card.querySelector('.trace-card-btn');
+
+                traceButton.addEventListener('click', async () => {
+                    traceButton.disabled = true;
+                    traceButton.textContent = 'Tracing…';
+                    statusEl.innerHTML = '<span style="font-size:0.72rem;color:var(--text-muted);">Opening the isolated tracer…</span>';
+                    try {
+                        const response = await fetch('/api/analyze-link', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ url: l.original })
+                        });
+                        const data = await response.json().catch(() => ({}));
+                        if (!response.ok || data.status !== 'success') {
+                            throw new Error(data.message || data.error || 'Trace failed');
+                        }
+                        if (currentResult !== result) return;
+
                         // Render concise redirect path steps
-                        let pathSteps = [];
-                        data.redirect_chain.forEach((step, sIdx) => {
+                        const pathSteps = [];
+                        (data.redirect_chain || []).forEach((step) => {
                             try {
                                 const urlObj = new URL(step.replace(/\[\.\]/g, '.').replace('hxxps', 'https').replace('hxxp', 'http'));
                                 pathSteps.push(urlObj.hostname);
@@ -1341,34 +1510,36 @@ displayForensics = function(result) {
                                 <strong style="color: var(--text-main);">Chain:</strong> ${pathString}
                             </div>
                         `;
-                        
-                        // Render thumbnail
-                        thumbEl.innerHTML = `
-                            <img class="traced-link-thumbnail-img" src="${data.screenshot}" alt="Webpage Preview" title="Click to view full size">
-                        `;
-                        thumbEl.querySelector('img').addEventListener('click', () => {
-                            openScreenshotLightbox(data.screenshot, data.final_url, data.title);
-                        });
-                    } else {
-                        // Error tracing link
+
+                        if (typeof data.screenshot === 'string' && data.screenshot.startsWith('data:image/png;base64,')) {
+                            const image = document.createElement('img');
+                            image.className = 'traced-link-thumbnail-img';
+                            image.src = data.screenshot;
+                            image.alt = 'Webpage Preview';
+                            image.title = 'Click to view full size';
+                            image.addEventListener('click', () => {
+                                openScreenshotLightbox(data.screenshot, data.final_url, data.title);
+                            });
+                            thumbEl.replaceChildren(image);
+                        }
+                        traceButton.textContent = 'Trace complete';
+                    } catch (err) {
                         statusEl.innerHTML = `
                             <span style="color: var(--threat-color); font-size: 0.72rem; font-weight: 500;">
-                                ⚠️ Trace Failed: ${escapeHtml(data.message)}
+                                ⚠️ Trace Failed: ${escapeHtml(err.message)}
                             </span>
                         `;
-                    }
-                })
-                .catch(err => {
-                    const statusEl = document.getElementById(`trace-status-${idx}`);
-                    if (statusEl) {
-                        statusEl.innerHTML = `
-                            <span style="color: var(--threat-color); font-size: 0.72rem; font-weight: 500;">
-                                ⚠️ Error: ${escapeHtml(err.message)}
-                            </span>
-                        `;
+                        traceButton.disabled = false;
+                        traceButton.textContent = 'Retry trace';
                     }
                 });
             });
+            if (links.length > 20) {
+                const note = document.createElement('div');
+                note.className = 'traced-link-loading-status';
+                note.textContent = `${links.length - 20} additional links were omitted to keep this view responsive.`;
+                tracedLinksGrid.appendChild(note);
+            }
         }
     }
 };
@@ -1382,9 +1553,111 @@ const modalBody       = document.getElementById('modalBody');
 
 let sandboxLiveMode    = false;
 let sandboxCurrentUrl  = '';
+let sandboxRequestController = null;
+let sandboxRequestGeneration = 0;
+
+const dialogStack = [];
+const backgroundRegions = [
+    document.querySelector('.app-header'),
+    document.querySelector('.grid-container'),
+].filter(Boolean);
+
+function syncDialogAccessibility() {
+    const topEntry = dialogStack[dialogStack.length - 1];
+    backgroundRegions.forEach(region => {
+        region.inert = Boolean(topEntry);
+        if (topEntry) region.setAttribute('aria-hidden', 'true');
+        else region.removeAttribute('aria-hidden');
+    });
+    document.querySelectorAll('.modal-overlay').forEach(dialog => {
+        const isActive = dialog.classList.contains('active');
+        dialog.inert = Boolean(isActive && (!topEntry || topEntry.dialog !== dialog));
+        dialog.setAttribute('aria-hidden', isActive ? 'false' : 'true');
+    });
+}
+
+function showDialog(dialog, closeCallback, preferredFocus) {
+    let entry = dialogStack.find(item => item.dialog === dialog);
+    if (!entry) {
+        entry = {
+            dialog,
+            closeCallback,
+            preferredFocus,
+            returnFocus: document.activeElement,
+        };
+        dialogStack.push(entry);
+    }
+    dialog.classList.add('active');
+    syncDialogAccessibility();
+    requestAnimationFrame(() => {
+        const target = preferredFocus || dialog.querySelector('button, input, [href], [tabindex]:not([tabindex="-1"])') || dialog;
+        target.focus();
+    });
+}
+
+function hideDialog(dialog) {
+    const index = dialogStack.findIndex(item => item.dialog === dialog);
+    const entry = index >= 0 ? dialogStack.splice(index, 1)[0] : null;
+    dialog.classList.remove('active');
+    syncDialogAccessibility();
+    const topEntry = dialogStack[dialogStack.length - 1];
+    const restoreTarget = entry?.returnFocus;
+    if (restoreTarget?.isConnected && (!topEntry || topEntry.dialog.contains(restoreTarget))) {
+        restoreTarget.focus();
+    } else if (topEntry) {
+        (topEntry.preferredFocus || topEntry.dialog).focus();
+    }
+}
+
+function beginSandboxRequest() {
+    if (sandboxRequestController) sandboxRequestController.abort();
+    sandboxRequestController = new AbortController();
+    return {
+        controller: sandboxRequestController,
+        generation: ++sandboxRequestGeneration,
+    };
+}
+
+function invalidateSandboxRequest() {
+    sandboxRequestGeneration += 1;
+    if (sandboxRequestController) sandboxRequestController.abort();
+    sandboxRequestController = null;
+}
+
+document.addEventListener('keydown', (e) => {
+    const topEntry = dialogStack[dialogStack.length - 1];
+    if (!topEntry) return;
+    if (e.key === 'Escape') {
+        e.preventDefault();
+        topEntry.closeCallback();
+        return;
+    }
+    if (e.key !== 'Tab') return;
+    const focusable = [...topEntry.dialog.querySelectorAll(
+        'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'
+    )].filter(element => element.getClientRects().length > 0);
+    if (focusable.length === 0) {
+        e.preventDefault();
+        topEntry.dialog.focus();
+        return;
+    }
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+    } else if (!topEntry.dialog.contains(document.activeElement)) {
+        e.preventDefault();
+        first.focus();
+    }
+});
 
 async function closeSandboxModal() {
-    screenshotModal.classList.remove('active');
+    invalidateSandboxRequest();
+    hideDialog(screenshotModal);
     if (sandboxLiveMode) {
         sandboxLiveMode = false;
         try {
@@ -1405,9 +1678,10 @@ screenshotModal.addEventListener('click', (e) => {
 
 // ── Static screenshot (safe read-only preview) ──
 async function openScreenshotSandbox(rawUrl) {
+    const request = beginSandboxRequest();
     sandboxCurrentUrl = rawUrl;
     sandboxLiveMode   = false;
-    screenshotModal.classList.add('active');
+    showDialog(screenshotModal, closeSandboxModal, modalCloseBtn);
 
     modalBody.innerHTML = `
         <div class="sandbox-loading">
@@ -1420,8 +1694,11 @@ async function openScreenshotSandbox(rawUrl) {
         const res = await fetch('/api/screenshot', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url: rawUrl })
+            body: JSON.stringify({ url: rawUrl }),
+            signal: request.controller.signal,
         }).then(r => r.json());
+
+        if (request.generation !== sandboxRequestGeneration || !screenshotModal.classList.contains('active')) return;
 
         if (res.status === 'success') {
             renderStaticScreenshot(rawUrl, res.image);
@@ -1429,6 +1706,7 @@ async function openScreenshotSandbox(rawUrl) {
             renderSandboxError(res.message);
         }
     } catch (err) {
+        if (err.name === 'AbortError' || request.generation !== sandboxRequestGeneration) return;
         renderSandboxError(err.message);
     }
 }
@@ -1452,6 +1730,7 @@ function renderStaticScreenshot(url, imageData) {
 
 // ── Live interactive sandbox ──
 async function openLiveSandbox(rawUrl) {
+    const request = beginSandboxRequest();
     sandboxLiveMode   = true;
     sandboxCurrentUrl = rawUrl;
 
@@ -1466,8 +1745,11 @@ async function openLiveSandbox(rawUrl) {
         const res = await fetch('/api/sandbox/start', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url: rawUrl })
+            body: JSON.stringify({ url: rawUrl }),
+            signal: request.controller.signal,
         }).then(r => r.json());
+
+        if (request.generation !== sandboxRequestGeneration || !screenshotModal.classList.contains('active')) return;
 
         if (res.status === 'success') {
             sandboxCurrentUrl = res.current_url || rawUrl;
@@ -1477,6 +1759,7 @@ async function openLiveSandbox(rawUrl) {
             renderSandboxError(res.message);
         }
     } catch (err) {
+        if (err.name === 'AbortError' || request.generation !== sandboxRequestGeneration) return;
         sandboxLiveMode = false;
         renderSandboxError(err.message);
     }
@@ -1650,9 +1933,14 @@ document.addEventListener('DOMContentLoaded', function () {
 const linkTraceModal = document.getElementById('linkTraceModal');
 const linkTraceCloseBtn = document.getElementById('linkTraceCloseBtn');
 const linkTraceBody = document.getElementById('linkTraceBody');
+let linkTraceRequestController = null;
+let linkTraceRequestGeneration = 0;
 
 function closeLinkTraceModal() {
-    linkTraceModal.classList.remove('active');
+    linkTraceRequestGeneration += 1;
+    if (linkTraceRequestController) linkTraceRequestController.abort();
+    linkTraceRequestController = null;
+    hideDialog(linkTraceModal);
 }
 
 linkTraceCloseBtn.addEventListener('click', closeLinkTraceModal);
@@ -1660,15 +1948,12 @@ linkTraceModal.addEventListener('click', (e) => {
     if (e.target === linkTraceModal) closeLinkTraceModal();
 });
 
-// Close modal on Escape key press
-document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-        closeLinkTraceModal();
-    }
-});
-
 async function openLinkTraceSandbox(rawUrl) {
-    linkTraceModal.classList.add('active');
+    if (linkTraceRequestController) linkTraceRequestController.abort();
+    linkTraceRequestController = new AbortController();
+    const requestController = linkTraceRequestController;
+    const requestGeneration = ++linkTraceRequestGeneration;
+    showDialog(linkTraceModal, closeLinkTraceModal, linkTraceCloseBtn);
     
     linkTraceBody.innerHTML = `
         <div class="sandbox-loading">
@@ -1681,8 +1966,11 @@ async function openLinkTraceSandbox(rawUrl) {
         const res = await fetch('/api/analyze-link', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url: rawUrl })
+            body: JSON.stringify({ url: rawUrl }),
+            signal: requestController.signal,
         }).then(r => r.json());
+
+        if (requestGeneration !== linkTraceRequestGeneration || !linkTraceModal.classList.contains('active')) return;
         
         if (res.status === 'success') {
             renderLinkTraceResult(res);
@@ -1690,6 +1978,7 @@ async function openLinkTraceSandbox(rawUrl) {
             renderLinkTraceError(res.message);
         }
     } catch (err) {
+        if (err.name === 'AbortError' || requestGeneration !== linkTraceRequestGeneration) return;
         renderLinkTraceError(err.message);
     }
 }
@@ -1805,11 +2094,11 @@ function openScreenshotLightbox(src, defangedUrl, title) {
         <div style="font-weight:600; color:#ffffff; font-size:0.88rem;">${escapeHtml(title || 'Page Preview')}</div>
         <div style="font-family:'JetBrains Mono', monospace; color:#cbd5e0; font-size:0.72rem; margin-top:0.25rem; word-break:break-all;">Destination: ${escapeHtml(defangedUrl)}</div>
     `;
-    screenshotLightboxModal.classList.add('active');
+    showDialog(screenshotLightboxModal, closeScreenshotLightbox, lightboxCloseBtn);
 }
 
 function closeScreenshotLightbox() {
-    screenshotLightboxModal.classList.remove('active');
+    hideDialog(screenshotLightboxModal);
     setTimeout(() => {
         lightboxImg.src = '';
     }, 200);
@@ -1819,12 +2108,3 @@ lightboxCloseBtn.addEventListener('click', closeScreenshotLightbox);
 screenshotLightboxModal.addEventListener('click', (e) => {
     if (e.target === screenshotLightboxModal) closeScreenshotLightbox();
 });
-document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') closeScreenshotLightbox();
-});
-
-// Auto-shutdown feature: trigger API shutdown when tab/window is closed
-window.addEventListener('beforeunload', () => {
-    // navigator.sendBeacon is highly reliable for running async requests during tab closure
-    navigator.sendBeacon('/api/shutdown');
-});

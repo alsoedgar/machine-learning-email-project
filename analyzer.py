@@ -8,6 +8,9 @@ import hashlib
 import re
 import socket
 import ipaddress
+import tempfile
+import time
+import shutil
 from datetime import datetime
 
 # Import modular components
@@ -53,36 +56,92 @@ def _is_safe_destination_url(url):
     try:
         from urllib.parse import urlparse
         real_url = _undefang_url(url)
-        if not real_url.startswith('http'):
+        if '://' not in real_url:
             real_url = 'https://' + real_url
             
         parsed = urlparse(real_url)
+        if parsed.scheme.lower() not in {'http', 'https'}:
+            return False
+        if parsed.username is not None or parsed.password is not None:
+            return False
         hostname = parsed.hostname
         if not hostname:
             return False
-            
-        # 1. Check string patterns (including loopbacks, private subnets, and Docker host loops)
-        lower_host = hostname.lower()
-        local_patterns = [
-            'localhost', '127.0.0.1', '192.168.', '10.', '172.16.', '172.17.', 
-            '172.18.', '172.19.', '172.20.', '172.21.', '172.22.', '172.23.', 
-            '172.24.', '172.25.', '172.26.', '172.27.', '172.28.', '172.29.', 
-            '172.30.', '172.31.', '[::1]', 'host.docker.internal', 
-            'gateway.docker.internal', 'host.wsl'
-        ]
-        if any(p in lower_host for p in local_patterns) or '.local' in lower_host:
+        try:
+            port = parsed.port
+            if port is None:
+                port = 443 if parsed.scheme.lower() == 'https' else 80
+        except ValueError:
+            return False
+        if not 1 <= port <= 65535:
             return False
             
-        # 2. Perform DNS resolution to verify destination IP block
-        ip = socket.gethostbyname(hostname)
-        ip_obj = ipaddress.ip_address(ip)
-        if ip_obj.is_private or ip_obj.is_loopback:
+        lower_host = hostname.lower().rstrip('.')
+        blocked_names = {
+            'localhost', 'host.docker.internal', 'gateway.docker.internal',
+            'host.wsl', 'metadata.google.internal'
+        }
+        if (
+            lower_host in blocked_names
+            or lower_host.endswith(('.localhost', '.local', '.internal', '.home', '.lan'))
+        ):
+            return False
+
+        try:
+            literal = ipaddress.ip_address(lower_host.strip('[]'))
+            addresses = {literal}
+        except ValueError:
+            addresses = {
+                ipaddress.ip_address(item[4][0])
+                for item in socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+            }
+        if not addresses or any(not address.is_global for address in addresses):
             return False
             
         return True
     except Exception:
         # Block on failure to resolve or invalid formats to be safe
         return False
+
+
+def _is_safe_websocket_url(url):
+    """Apply the HTTP destination policy to ws:// and wss:// endpoints."""
+    try:
+        from urllib.parse import urlparse
+        parsed = urlparse(_undefang_url(url))
+        if parsed.scheme.lower() not in {'ws', 'wss'}:
+            return False
+        http_scheme = 'https' if parsed.scheme.lower() == 'wss' else 'http'
+        return _is_safe_destination_url(parsed._replace(scheme=http_scheme).geturl())
+    except Exception:
+        return False
+
+
+def _install_context_network_guards(context):
+    """Cover every page, popup, and WebSocket in a Playwright context."""
+    def handle_route(route, request):
+        try:
+            if _is_safe_destination_url(request.url):
+                route.continue_()
+            else:
+                route.abort('blockedbyclient')
+        except Exception:
+            route.abort('failed')
+
+    def handle_websocket(websocket_route):
+        try:
+            if _is_safe_websocket_url(websocket_route.url):
+                websocket_route.connect_to_server()
+            else:
+                websocket_route.close(code=1008, reason='Destination blocked')
+        except Exception:
+            try:
+                websocket_route.close(code=1011, reason='Validation failed')
+            except Exception:
+                pass
+
+    context.route('**/*', handle_route)
+    context.route_web_socket('**/*', handle_websocket)
 
 def _sandbox_screenshot():
     """Internal: capture PNG screenshot from active sandbox page as base64 data URI."""
@@ -91,32 +150,51 @@ def _sandbox_screenshot():
     return f'data:image/png;base64,{encoded}'
 
 def get_seed_dataset():
-    """Loads the 42 bootstrapping email training templates from JSON."""
+    """Load and validate the bundled seed data.
+
+    A corrupt or missing corpus must fail closed. Older releases silently built
+    an empty classifier that labeled every message Safe.
+    """
     try:
         base_path = sys._MEIPASS
     except Exception:
         base_path = os.path.dirname(os.path.abspath(__file__))
     seed_path = os.path.join(base_path, "data", "seed_dataset.json")
-    try:
-        with open(seed_path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        emails = []
-        labels = []
-        for entry in data.get("safe", []):
-            emails.append(entry["subject"] + "\n" + entry["body"])
-            labels.append("Safe")
-        for entry in data.get("malicious", []):
-            emails.append(entry["subject"] + "\n" + entry["body"])
-            labels.append("Malicious")
-        for entry in data.get("spam", []):
-            emails.append(entry["subject"] + "\n" + entry["body"])
-            labels.append("Spam")
-        return emails, labels
-    except Exception:
-        return [], []
+    with open(seed_path, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or not all(isinstance(data.get(key), list) for key in ('safe', 'malicious', 'spam')):
+        raise RuntimeError("Seed dataset is missing required Safe, Malicious, or Spam groups")
+
+    emails = []
+    labels = []
+    for source_key, label in (("safe", "Safe"), ("malicious", "Malicious"), ("spam", "Spam")):
+        for entry in data[source_key]:
+            if not isinstance(entry, dict):
+                continue
+            subject = str(entry.get("subject", ""))
+            body = str(entry.get("body", ""))
+            if not (subject.strip() or body.strip()):
+                continue
+
+            # The bundled CEAS sample incorrectly mapped a repeated legitimate
+            # CNN newsletter campaign to Malicious. Treat these bulk campaigns
+            # as Spam until the dataset carries source-quality labels.
+            if label == "Malicious" and subject.strip() in {
+                "CNN.com Daily Top 10",
+                "Karma sutra and massage foreplay techniques",
+            }:
+                effective_label = "Spam"
+            else:
+                effective_label = label
+            emails.append(subject + "\n" + body)
+            labels.append(effective_label)
+
+    if len(set(labels)) != 3:
+        raise RuntimeError("Seed dataset does not contain all three classifier labels")
+    return emails, labels
 
 class EmailAnalyzer:
-    """The unified analyzer combining email parsing, heuristics, and Naive Bayes ML."""
+    """Unified parsing, security-rule, and TF-IDF text-model analysis."""
     def __init__(self, model_dir=None):
         try:
             is_frozen = getattr(sys, 'frozen', False)
@@ -126,33 +204,45 @@ class EmailAnalyzer:
 
         if model_dir is None:
             if getattr(sys, 'frozen', False):
-                # Write to the directory of the executable for portability
-                model_dir = os.path.dirname(sys.executable)
+                # Packaged apps may live in a read-only directory. Keep mutable
+                # model/feedback/whitelist data in the user's app-data folder.
+                app_data_root = os.environ.get('LOCALAPPDATA')
+                if not app_data_root:
+                    app_data_root = os.path.join(os.path.expanduser('~'), '.local', 'share')
+                model_dir = os.path.join(app_data_root, 'EmailAssessor')
             elif os.path.exists('/.dockerenv') or os.environ.get('IS_DOCKER') == 'true':
                 model_dir = '/app/data'
             else:
                 model_dir = os.path.dirname(os.path.abspath(__file__))
                 
-        self.model_path = os.path.join(model_dir, "model_state.json")
+        os.makedirs(model_dir, exist_ok=True)
+        self.model_dir = model_dir
+        self.model_path = os.path.join(model_dir, "model_state.joblib")
         self.feedback_csv_path = os.path.join(model_dir, "feedback_log.csv")
         self.whitelist_path = os.path.join(model_dir, "whitelisted_senders.json")
         
         # Bundled assets fallback paths
-        self.assets_model_path = os.path.join(assets_dir, "model_state.json")
+        self.assets_model_path = os.path.join(assets_dir, "model_state.joblib")
         self.assets_whitelist_path = os.path.join(assets_dir, "whitelisted_senders.json")
         
         self.classifier = NaiveBayesClassifier()
         self.whitelisted_domains = set()
+        if getattr(sys, 'frozen', False):
+            self._migrate_legacy_state(os.path.dirname(sys.executable))
         self.load_whitelist()
         
-        # Load writable model state first, fallback to read-only assets
-        loaded = self.classifier.load(self.model_path)
+        seed_emails, seed_labels = get_seed_dataset()
+        seed_hash = self.classifier.calculate_dataset_hash(seed_emails, seed_labels)
+
+        # Load writable model state first, fallback to read-only assets. Dataset
+        # and library version checks prevent stale legacy weights from surviving.
+        loaded = self.classifier.load(self.model_path, expected_dataset_hash=seed_hash)
         if not loaded:
-            loaded = self.classifier.load(self.assets_model_path)
+            loaded = self.classifier.load(self.assets_model_path, expected_dataset_hash=seed_hash)
             
         if not loaded:
-            emails, labels = get_seed_dataset()
-            self.classifier.train(emails, labels)
+            self.classifier.train(seed_emails, seed_labels)
+            self.classifier.seed_dataset_hash = seed_hash
             try:
                 self.classifier.save(self.model_path)
             except Exception as e:
@@ -160,48 +250,149 @@ class EmailAnalyzer:
             
         self.hybrid_classifier = HybridPhishingClassifier(self.classifier)
 
+    def _migrate_legacy_state(self, legacy_dir):
+        """Move validated pre-upgrade EXE-side state into the app-data path."""
+        if not legacy_dir or os.path.abspath(legacy_dir) == os.path.abspath(self.model_dir):
+            return
+
+        legacy_whitelist = os.path.join(legacy_dir, 'whitelisted_senders.json')
+        if not os.path.exists(self.whitelist_path) and os.path.exists(legacy_whitelist):
+            try:
+                if os.path.getsize(legacy_whitelist) <= 1_000_000:
+                    with open(legacy_whitelist, 'r', encoding='utf-8') as source:
+                        domains = json.load(source)
+                    if isinstance(domains, list):
+                        normalized = {self._normalize_domain(domain) for domain in domains}
+                        self.save_whitelist({domain for domain in normalized if domain})
+            except Exception:
+                pass
+
+        legacy_feedback = os.path.join(legacy_dir, 'feedback_log.csv')
+        if not os.path.exists(self.feedback_csv_path) and os.path.exists(legacy_feedback):
+            temp_path = None
+            try:
+                if os.path.getsize(legacy_feedback) > 50 * 1024 * 1024:
+                    return
+                with open(legacy_feedback, 'r', encoding='utf-8', newline='') as source:
+                    header = next(csv.reader(source), [])
+                if not {'subject', 'from', 'body_text', 'human_verdict'}.issubset(set(header)):
+                    return
+                fd, temp_path = tempfile.mkstemp(
+                    prefix='email-assessor-feedback-', suffix='.tmp', dir=self.model_dir
+                )
+                with os.fdopen(fd, 'wb') as target, open(legacy_feedback, 'rb') as source:
+                    shutil.copyfileobj(source, target, length=1024 * 1024)
+                    target.flush()
+                    os.fsync(target.fileno())
+                os.replace(temp_path, self.feedback_csv_path)
+                temp_path = None
+            except Exception:
+                pass
+            finally:
+                if temp_path and os.path.exists(temp_path):
+                    try:
+                        os.remove(temp_path)
+                    except OSError:
+                        pass
+
     def load_whitelist(self):
         read_path = self.whitelist_path
         if not os.path.exists(read_path) and os.path.exists(self.assets_whitelist_path):
             read_path = self.assets_whitelist_path
             
         if not os.path.exists(read_path):
-            # Outlook infrastructure and Microsoft/Google safe defaults
-            default_whitelist = ["outlook.com", "microsoft.com", "google.com", "gmail.com"]
-            try:
-                with open(self.whitelist_path, 'w', encoding='utf-8') as f:
-                    json.dump(default_whitelist, f)
-            except Exception:
-                pass
+            # Trust is opt-in. Public mailbox providers must never be globally
+            # whitelisted because anyone can create an account on them.
+            default_whitelist = []
             self.whitelisted_domains = set(default_whitelist)
+            self.save_whitelist()
         else:
             try:
                 with open(read_path, 'r', encoding='utf-8') as f:
                     data = json.load(f)
-                    self.whitelisted_domains = set(data)
+                    if not isinstance(data, list):
+                        raise ValueError("Whitelist must contain a JSON list")
+                    normalized_domains = {
+                        self._normalize_domain(domain) for domain in data
+                    }
+                    self.whitelisted_domains = {
+                        domain for domain in normalized_domains if domain
+                    }
             except Exception:
                 self.whitelisted_domains = set()
 
-    def save_whitelist(self):
+    def save_whitelist(self, domains=None):
+        domains_to_save = set(self.whitelisted_domains if domains is None else domains)
+        directory = os.path.dirname(os.path.abspath(self.whitelist_path))
+        temp_path = None
         try:
-            with open(self.whitelist_path, 'w', encoding='utf-8') as f:
-                json.dump(list(self.whitelisted_domains), f, indent=2)
+            os.makedirs(directory, exist_ok=True)
+            fd, temp_path = tempfile.mkstemp(
+                prefix='email-assessor-whitelist-', suffix='.tmp', dir=directory
+            )
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                json.dump(sorted(domains_to_save), f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            for attempt in range(5):
+                try:
+                    os.replace(temp_path, self.whitelist_path)
+                    temp_path = None
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.05 * (2 ** attempt))
             return True
         except Exception:
             return False
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
 
     def add_to_whitelist(self, domain):
-        cleaned = domain.strip().lower()
+        cleaned = self._normalize_domain(domain)
         if cleaned:
-            self.whitelisted_domains.add(cleaned)
-            return self.save_whitelist()
+            updated = self.whitelisted_domains | {cleaned}
+            if self.save_whitelist(updated):
+                self.whitelisted_domains = updated
+                return True
         return False
 
+    @staticmethod
+    def _normalize_domain(domain):
+        """Return a canonical ASCII domain, or an empty string when invalid."""
+        if not isinstance(domain, str):
+            return ''
+        candidate = domain.strip().rstrip('.')
+        if not candidate or candidate.startswith('.'):
+            return ''
+        try:
+            ascii_domain = candidate.encode('idna').decode('ascii').lower()
+        except Exception:
+            return ''
+        if len(ascii_domain) > 253 or not re.fullmatch(
+            r'(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',
+            ascii_domain,
+            re.I
+        ):
+            return ''
+        return ascii_domain
+
+    @staticmethod
+    def _is_valid_domain(domain):
+        return bool(EmailAnalyzer._normalize_domain(domain))
+
     def remove_from_whitelist(self, domain):
-        cleaned = domain.strip().lower()
+        cleaned = self._normalize_domain(domain)
         if cleaned in self.whitelisted_domains:
-            self.whitelisted_domains.remove(cleaned)
-            return self.save_whitelist()
+            updated = self.whitelisted_domains - {cleaned}
+            if self.save_whitelist(updated):
+                self.whitelisted_domains = updated
+                return True
         return False
 
     def cross_reference_logs(self, sender, links, attachments):
@@ -280,8 +471,12 @@ class EmailAnalyzer:
             
         return similarities
 
-    def generate_personalized_summary(self, parsed, heuristics, ml_pred, ml_conf, ml_probs, assessment):
+    def generate_personalized_summary(
+        self, parsed, heuristics, ml_pred, ml_conf, ml_probs, assessment,
+        metadata_features=None, rule_override=False
+    ):
         summary_parts = []
+        metadata_features = metadata_features or {}
         flags = heuristics['flags']
         sender_addr = parsed.get('from', '')
         sender_domain = HeuristicsAnalyzer.get_email_domain(sender_addr)
@@ -301,8 +496,8 @@ class EmailAnalyzer:
         elif assessment == "POTENTIAL PHISHING":
             dynamic_overview = (
                 f"### 🛑 Phishing Warning\n"
-                f"This message shows clear indicators of a phishing attempt from `{sender_domain or 'unknown source'}`. "
-                f"It contains spoofed domains or suspicious call-to-actions designed to compromise credentials."
+                f"This message from `{sender_domain or 'unknown source'}` triggered high-risk phishing indicators. "
+                f"Treat its links, attachments, and requests as unsafe until independently verified."
             )
         elif assessment == "SPAM DETECTED":
             dynamic_overview = (
@@ -315,26 +510,30 @@ class EmailAnalyzer:
             content_lower = (parsed.get('subject', '') + " " + parsed.get('body_text', '')).lower()
             if "job" in content_lower or "position" in content_lower or "career" in content_lower:
                 dynamic_overview = (
-                    f"### 🔍 Verified Opportunity\n"
-                    f"This email from `{sender_domain}` appears to be a legitimate job posting or professional inquiry. "
-                    f"No deceptive links, suspicious urgency cues, or sender mismatches were found."
+                    f"### 🔍 Opportunity Review\n"
+                    f"This email from `{sender_domain or 'an unknown sender'}` resembles a job posting or professional inquiry. "
+                    f"No high-risk indicators were detected, but the opportunity has not been independently verified."
                 )
             else:
                 dynamic_overview = (
                     f"### 🔍 Safety Summary\n"
-                    f"No suspicious markers were detected in this message. The email from `{sender_domain}` aligns "
-                    f"with all standard safety checks and Naive Bayes heuristics."
+                    f"No high-risk markers were detected in this message from `{sender_domain or 'an unknown sender'}`. "
+                    f"This is a preliminary local assessment, not a guarantee that the message is legitimate."
                 )
 
         summary_parts.append(dynamic_overview)
         
         # Add detailed metrics header
-        if assessment == "SAFE":
-            summary_parts.append(f"Based on heuristics and text analysis, this email is classified as **LIKELY SAFE** ({ml_conf:.0%} confidence).")
+        if rule_override:
+            summary_parts.append(
+                "Rule-based security indicators overrode the text model. The model probability is shown separately and should not be read as confidence in the final verdict."
+            )
+        elif assessment == "SAFE":
+            summary_parts.append(f"The local text model classifies this email as **LIKELY SAFE** ({ml_conf:.0%} model probability).")
         elif assessment == "SPAM DETECTED":
-            summary_parts.append(f"This email is flagged as **SPAM / BULK ADVERTISEMENT** (Confidence: {ml_conf:.0%}).")
+            summary_parts.append(f"The local text model flags this email as **SPAM / BULK ADVERTISEMENT** ({ml_conf:.0%} model probability).")
         else:
-            summary_parts.append(f"This email is flagged as a **POTENTIAL PHISHING THREAT** (Confidence: {ml_conf:.0%}).")
+            summary_parts.append(f"The local text model flags this email as a **POTENTIAL PHISHING THREAT** ({ml_conf:.0%} model probability).")
             
         # 2. Red Flags Present
         flags = heuristics['flags']
@@ -361,11 +560,17 @@ class EmailAnalyzer:
             
         if flags.get('spam_heuristics'):
             red_flags.append("**Bulk Promotional Content**: Excessive capitalization, currency density, or promotional keywords found.")
+
+        if metadata_features.get('authentication_failure', 0.0) > 0:
+            red_flags.append("**Email Authentication Failure**: SPF, DKIM, or DMARC reported a failure or temporary error.")
+
+        if metadata_features.get('dangerous_attachment', 0.0) > 0:
+            red_flags.append("**Dangerous Attachment Type**: An executable, script, disk image, or macro-enabled document was attached.")
             
         if ml_pred == 'Malicious':
-            red_flags.append(f"**ML Phishing Signature Match**: The Naive Bayes text model predicts malicious intent with {ml_conf:.0%} confidence.")
+            red_flags.append(f"**ML Phishing Signature Match**: The TF-IDF text model predicts malicious intent with {ml_conf:.0%} probability.")
         elif ml_pred == 'Spam':
-            red_flags.append(f"**ML Spam Pattern Match**: The Naive Bayes text model predicts bulk advertising style with {ml_conf:.0%} confidence.")
+            red_flags.append(f"**ML Spam Pattern Match**: The TF-IDF text model predicts bulk advertising style with {ml_conf:.0%} probability.")
             
         if red_flags:
             summary_parts.append("### ⚠️ Red Flags Present\n" + "\n".join([f"- {flag}" for flag in red_flags]))
@@ -430,9 +635,7 @@ class EmailAnalyzer:
             next_steps.append("Do **NOT** click any links or download attachments in this email yet.")
             if detected_phones:
                 next_steps.append(f"Do **NOT** call the phone number(s) found in the email (" + ", ".join([f"`{p}`" for p in detected_phones]) + "). Phishers use spoofed support numbers to conduct voice phishing (vishing) scams.")
-            if sender_domain:
-                next_steps.append(f"Verify manually: open a browser and type the official URL (`https://{sender_domain}`) instead of using links inside the message.")
-            next_steps.append("Contact the sender organization using a verified phone number or public contact page found on their official, independently-searched website (e.g. via Google or their official directory).")
+            next_steps.append("Find the organization independently using a trusted bookmark, known phone number, or separately located official website; do not trust the sender domain as proof of identity.")
             next_steps.append("Forward this email to your security operations team or email provider's abuse desk.")
         else:
             next_steps.append("The email appears clean, but always exercise caution before downloading unexpected attachments.")
@@ -442,10 +645,14 @@ class EmailAnalyzer:
         return "\n\n".join(summary_parts)
 
     def analyze_email(self, raw_content):
+        if not isinstance(raw_content, str) or not raw_content.strip():
+            raise ValueError("Email content is empty")
         parsed = EmailParser.parse_raw_email(raw_content)
+        analysis_parsed = dict(parsed)
+        analysis_parsed['body_text'] = parsed.get('analysis_text', parsed['body_text'])
         
         # Extract off-platform contacts (phones and alternative emails)
-        body_and_subject = parsed['subject'] + "\n" + parsed['body_text']
+        body_and_subject = parsed['subject'] + "\n" + analysis_parsed['body_text']
         phone_pattern = re.compile(r'\b(?:\+?1[-. ]?)?\(?[2-9]\d{2}\)?[-. ]?\d{3}[-. ]?\d{4}\b')
         phones = list(set(phone_pattern.findall(body_and_subject)))
         
@@ -478,71 +685,99 @@ class EmailAnalyzer:
                 is_sender_whitelisted = True
                 break
                 
-        heuristics_results = HeuristicsAnalyzer.analyze(parsed, is_sender_whitelisted=is_sender_whitelisted)
+        heuristics_results = HeuristicsAnalyzer.analyze(
+            analysis_parsed, is_sender_whitelisted=is_sender_whitelisted
+        )
         
-        full_text = parsed['subject'] + "\n" + parsed['body_text']
+        full_text = parsed['subject'] + "\n" + analysis_parsed['body_text']
         
         # Extract metadata mismatch features
-        metadata_features = EmailFeatureExtractor.extract_features(raw_content, parsed, heuristics_results)
+        metadata_features = EmailFeatureExtractor.extract_features(
+            raw_content, analysis_parsed, heuristics_results, origin_data=origin_data
+        )
         
         # Use upgraded Hybrid Phishing Classifier (Ensemble)
         ml_pred, ml_conf, ml_probs = self.hybrid_classifier.predict(full_text, metadata_features)
-        
-        critical_heuristics = (
-            heuristics_results['flags']['display_text_mismatch'] or
-            heuristics_results['flags']['domain_mismatch'] or
-            heuristics_results['flags']['suspicious_tld']
-        )
         
         reasons = list(heuristics_results['reasons'])
         
         # Append metadata indicator findings to reasons
         if metadata_features.get('display_brand_mismatch', 0.0) > 0:
             reasons.append("Sender display name brand spoofing detected")
-        if metadata_features.get('origin_network_anomaly', 0.0) > 0:
-            if origin_data.get('is_vpn'):
-                reasons.append("Routing network anomaly: SMTP relay via anonymous VPN/Proxy detected")
-            elif origin_data.get('is_hosting'):
-                reasons.append("Routing network anomaly: SMTP relay via automated hosting server detected")
-            else:
-                reasons.append("Geographic routing anomaly: SMTP relay through Nigeria detected")
         if metadata_features.get('reply_to_mismatch', 0.0) > 0:
             reasons.append("Reply-To header domain mismatch detected")
-            
-        if heuristics_results['flags'].get('univ_scam_detected'):
+        if metadata_features.get('authentication_failure', 0.0) > 0:
+            reasons.append("SPF, DKIM, or DMARC authentication reported a failure")
+        if metadata_features.get('dangerous_attachment', 0.0) > 0:
+            reasons.append("Dangerous executable, script, disk image, or macro-enabled attachment detected")
+
+        flags = heuristics_results['flags']
+        hard_rule = bool(
+            flags.get('display_text_mismatch')
+            or flags.get('fake_domain_detected')
+            or flags.get('univ_scam_detected')
+            or metadata_features.get('display_brand_mismatch', 0.0) > 0
+            or metadata_features.get('dangerous_attachment', 0.0) > 0
+            or (
+                metadata_features.get('authentication_failure', 0.0) >= 1.0
+                and (flags.get('domain_mismatch') or flags.get('urgency_detected'))
+            )
+        )
+        medium_signals = sum(bool(value) for value in (
+            flags.get('domain_mismatch'),
+            flags.get('suspicious_tld'),
+            flags.get('urgency_detected'),
+            metadata_features.get('reply_to_mismatch', 0.0) > 0,
+            metadata_features.get('authentication_failure', 0.0) > 0,
+        ))
+        combined_rule = medium_signals >= 2 and bool(
+            flags.get('domain_mismatch')
+            or flags.get('suspicious_tld')
+            or metadata_features.get('reply_to_mismatch', 0.0) > 0
+        )
+
+        rule_override = False
+        if hard_rule or combined_rule:
             assessment = "POTENTIAL PHISHING"
-            overall_confidence = max(0.92, ml_probs["Malicious"])
+            rule_override = ml_pred != "Malicious"
         elif ml_pred == "Malicious":
-            reasons.append(f"ML hybrid model predicts malicious intent ({ml_conf:.0%} confidence)")
+            reasons.append(f"Local text model predicts malicious intent ({ml_conf:.0%} probability)")
             assessment = "POTENTIAL PHISHING"
-            overall_confidence = ml_probs["Malicious"]
         elif ml_pred == "Spam":
-            reasons.append(f"ML hybrid model predicts bulk marketing/spam ({ml_conf:.0%} confidence)")
+            reasons.append(f"Local text model predicts bulk marketing/spam ({ml_conf:.0%} probability)")
             assessment = "SPAM DETECTED"
-            overall_confidence = ml_probs["Spam"]
+        elif flags.get('spam_heuristics'):
+            reasons.append("Promotional spam rules overrode the text model")
+            assessment = "SPAM DETECTED"
+            rule_override = True
         else:
-            if critical_heuristics:
-                reasons.append(f"ML hybrid model predicts safe, but critical heuristics were flagged")
-                assessment = "POTENTIAL PHISHING"
-                overall_confidence = max(0.65, ml_probs["Malicious"])
-            elif heuristics_results['flags']['spam_heuristics']:
-                reasons.append("ML hybrid model predicts safe, but spam heuristics were triggered")
-                assessment = "SPAM DETECTED"
-                overall_confidence = max(0.65, ml_probs["Spam"])
-            else:
-                assessment = "SAFE"
-                overall_confidence = ml_probs["Safe"]
+            assessment = "SAFE"
+
+        display_class = {
+            "POTENTIAL PHISHING": "Malicious",
+            "SPAM DETECTED": "Spam",
+            "SAFE": "Safe",
+        }[assessment]
+        overall_confidence = None if rule_override else ml_probs[display_class]
+
+        text_risk_score = 1.0 - ml_probs.get("Safe", 0.0)
+        risk_score = text_risk_score
+        if assessment == "POTENTIAL PHISHING" and rule_override:
+            risk_score = max(risk_score, 0.86 if hard_rule else 0.72)
+        elif assessment == "SPAM DETECTED" and rule_override:
+            risk_score = max(risk_score, 0.60)
                 
         # Perform historical log threat cross-referencing
         similarities = self.cross_reference_logs(parsed['from'], parsed['links'], parsed['attachments'])
         
         # Compile dynamic forensic personalized summary
         summary = self.generate_personalized_summary(
-            parsed, heuristics_results, ml_pred, ml_conf, ml_probs, assessment
+            analysis_parsed, heuristics_results, ml_pred, ml_conf, ml_probs, assessment,
+            metadata_features=metadata_features, rule_override=rule_override
         )
         
         # Compute dynamic visual threat index (phishing prob + spam prob)
-        gauge_score = ml_probs.get("Malicious", 0.0) + ml_probs.get("Spam", 0.0)
+        gauge_score = text_risk_score
                 
         return {
             'metadata': {
@@ -551,6 +786,7 @@ class EmailAnalyzer:
                 'to': parsed['to'],
                 'date': parsed['date'],
                 'body_text': parsed['body_text'],
+                'analysis_text': parsed.get('analysis_text', parsed['body_text']),
                 'body_html': parsed['body_html']
             },
             'heuristics': {
@@ -571,6 +807,8 @@ class EmailAnalyzer:
             },
             'assessment': assessment,
             'confidence': overall_confidence,
+            'risk_score': risk_score,
+            'assessment_basis': 'security_rules' if rule_override else 'text_model',
             'reasons': reasons,
             'similarities': similarities,
             'summary': summary
@@ -598,30 +836,47 @@ class EmailAnalyzer:
             # Data Minimization: Store only safe metadata hashes for attachments
             minimized_attachments = []
             for att in email_metadata.get('attachments', []):
+                if not isinstance(att, dict):
+                    continue
                 minimized_attachments.append({
-                    'filename_hash': hashlib.sha256(att.get('filename', '').encode('utf-8')).hexdigest()[:16],
-                    'sha256': att.get('sha256', ''),
-                    'size': att.get('size', 0)
+                    'filename_hash': hashlib.sha256(str(att.get('filename', '')).encode('utf-8')).hexdigest()[:16],
+                    'sha256': str(att.get('sha256', ''))[:128],
+                    'size': max(0, int(att.get('size', 0))) if str(att.get('size', 0)).isdigit() else 0
                 })
+
+            minimized_links = []
+            for link in email_metadata.get('defanged_links', []):
+                if not isinstance(link, dict):
+                    continue
+                minimized_links.append({
+                    'original': str(link.get('original', ''))[:4096],
+                    'defanged': str(link.get('defanged', ''))[:4096],
+                    'anchor': str(link.get('anchor', ''))[:2000],
+                })
+
+            feedback_body = str(
+                email_metadata.get('analysis_text')
+                or email_metadata.get('body_text', '')
+            )[:1_000_000]
 
             with open(self.feedback_csv_path, 'a', newline='', encoding='utf-8') as f:
                 writer = csv.writer(f)
                 if not file_exists or os.path.getsize(self.feedback_csv_path) == 0:
                     writer.writerow([
                         'timestamp', 'subject', 'from', 'body_text', 
-                        'model_prediction', 'model_confidence', 'human_verdict',
+                        'assessment_prediction', 'assessment_confidence', 'human_verdict',
                         'defanged_links', 'attachments'
                     ])
                 
                 writer.writerow([
                     datetime.now().isoformat(),
-                    email_metadata.get('subject', ''),
-                    email_metadata.get('from', ''),
-                    email_metadata.get('body_text', '').replace('\n', ' [NEWLINE] '),
+                    str(email_metadata.get('subject', ''))[:10_000],
+                    str(email_metadata.get('from', ''))[:10_000],
+                    feedback_body.replace('\n', ' [NEWLINE] '),
                     prediction,
                     f"{confidence:.4f}",
                     human_verdict,
-                    json.dumps(email_metadata.get('defanged_links', [])),
+                    json.dumps(minimized_links),
                     json.dumps(minimized_attachments)
                 ])
             return True
@@ -630,6 +885,7 @@ class EmailAnalyzer:
 
     def retrain_model(self):
         seed_emails, seed_labels = get_seed_dataset()
+        seed_hash = self.classifier.calculate_dataset_hash(seed_emails, seed_labels)
         # If there is feedback, blend it with seed data
         if os.path.exists(self.feedback_csv_path):
             result = self.classifier.train_on_feedback(
@@ -639,6 +895,7 @@ class EmailAnalyzer:
                 return True
         # Fallback: retrain on seed data alone (no feedback yet)
         self.classifier.train(seed_emails, seed_labels)
+        self.classifier.seed_dataset_hash = seed_hash
         self.classifier.save(self.model_path)
         return True
 
@@ -654,6 +911,12 @@ class EmailAnalyzer:
             
         import base64
         
+        if not _is_safe_destination_url(url):
+            return {
+                'status': 'error',
+                'message': 'Navigation to local intranet, private subnets, or loopback addresses is restricted for security.'
+            }
+
         # Un-defang the URL (restore protocols and dots)
         real_url = url.strip()
         if real_url.lower().startswith("hxxps://"):
@@ -677,12 +940,16 @@ class EmailAnalyzer:
                 context = browser.new_context(
                     viewport={'width': 1280, 'height': 800},
                     ignore_https_errors=True,
+                    accept_downloads=False,
+                    service_workers='block',
                     user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
                     locale='en-US',
                     timezone_id='America/New_York'
                 )
                 context.grant_permissions([])
+                _install_context_network_guards(context)
                 page = context.new_page()
+                page.on('popup', lambda popup: popup.close())
                 
                 # Apply runtime antidetect js scripts to override navigator.webdriver parameters
                 page.add_init_script("""
@@ -693,19 +960,6 @@ class EmailAnalyzer:
                         runtime: {}
                     };
                 """)
-                
-                # Proactive Network Sandboxing: Block requests targeting private subnets
-                def handle_route(route, request):
-                    try:
-                        req_url = request.url
-                        if not _is_safe_destination_url(req_url):
-                            route.abort("blockedbyclient")
-                        else:
-                            route.continue_()
-                    except Exception:
-                        route.abort("failed")
-                        
-                page.route("**/*", handle_route)
                 
                 # Navigate with a strict 7-second timeout
                 page.goto(real_url, timeout=7000, wait_until="load")
@@ -764,6 +1018,8 @@ class EmailAnalyzer:
                 context = _sandbox_browser.new_context(
                     viewport={'width': 1280, 'height': 800},
                     ignore_https_errors=True,
+                    accept_downloads=False,
+                    service_workers='block',
                     user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
                     locale='en-US',
                     timezone_id='America/New_York'
@@ -771,8 +1027,10 @@ class EmailAnalyzer:
                 
                 # Prevent geolocation, notification, and microphone permissions
                 context.grant_permissions([])
+                _install_context_network_guards(context)
                 
                 _sandbox_page = context.new_page()
+                _sandbox_page.on('popup', lambda popup: popup.close())
                 
                 # Apply runtime antidetect js scripts to override navigator.webdriver parameters
                 _sandbox_page.add_init_script("""
@@ -783,22 +1041,6 @@ class EmailAnalyzer:
                         runtime: {}
                     };
                 """)
-                
-                # Proactive Network Sandboxing: Intercept all outgoing network requests on the page
-                # to completely drop traffic attempting to hit private subnets or loopback at runtime.
-                # This mitigates HTTP/2 tunnels, multi-step redirects, or WebSockets targeting localhost.
-                def handle_route(route, request):
-                    try:
-                        req_url = request.url
-                        if not _is_safe_destination_url(req_url):
-                            print(f"[!] Blocked suspicious intranet request in sandbox: {req_url}")
-                            route.abort("blockedbyclient")
-                        else:
-                            route.continue_()
-                    except Exception:
-                        route.abort("failed")
-                        
-                _sandbox_page.route("**/*", handle_route)
                 
                 _sandbox_page.goto(real_url, timeout=15000, wait_until='domcontentloaded')
                 _sandbox_current_url = _sandbox_page.url
@@ -968,12 +1210,16 @@ class EmailAnalyzer:
                 context = browser.new_context(
                     viewport={'width': 1280, 'height': 800},
                     ignore_https_errors=True,
+                    accept_downloads=False,
+                    service_workers='block',
                     user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
                     locale='en-US',
                     timezone_id='America/New_York'
                 )
                 context.grant_permissions([])
+                _install_context_network_guards(context)
                 page = context.new_page()
+                page.on('popup', lambda popup: popup.close())
                 
                 # Apply runtime antidetect js scripts to override navigator.webdriver parameters
                 page.add_init_script("""
@@ -984,19 +1230,6 @@ class EmailAnalyzer:
                         runtime: {}
                     };
                 """)
-                
-                # Proactive Network Sandboxing: Intercept and abort any redirect or asset request targeting private subnets
-                def handle_route(route, request):
-                    try:
-                        req_url = request.url
-                        if not _is_safe_destination_url(req_url):
-                            route.abort("blockedbyclient")
-                        else:
-                            route.continue_()
-                    except Exception:
-                        route.abort("failed")
-                        
-                page.route("**/*", handle_route)
                 
                 # Listen to frame navigated events to build our redirect chain
                 def handle_frame_navigated(frame):
@@ -1072,4 +1305,3 @@ class EmailAnalyzer:
                 'status': 'error',
                 'message': f"Link trace failed: {str(e)}"
             }
-

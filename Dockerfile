@@ -57,21 +57,21 @@ COPY --chown=appuser:appgroup . .
 
 # Remove files that should not exist inside the container image
 RUN rm -rf .venv/ .git/ __pycache__/ build/ dist/ *.spec *.exe \
-    uploads/ feedback_log.csv model_state.json 2>/dev/null || true
+    uploads/ feedback_log.csv model_state.json model_state.joblib 2>/dev/null || true
 
 # Create required runtime directories with correct ownership
 RUN mkdir -p /app/uploads /app/data && \
     chown -R appuser:appgroup /app/uploads /app/data
 
-# Train the ML model during build so it's ready on first launch.
-# If seed data is present, this pre-computes the vocabulary and model weights.
+# Validate the bundled corpus during the image build. The writable model artifact
+# is created on first start inside /app/data, which is the persistent volume.
 RUN chown -R appuser:appgroup /app
 USER appuser
 RUN python -c "\
-from analyzer import EmailAnalyzer; \
-a = EmailAnalyzer(); \
-print('[Docker Build] ML model state:', 'ready' if a.classifier else 'no seed data')" \
-    2>/dev/null || echo "[Docker Build] Model pre-training skipped (no seed data)"
+from analyzer import get_seed_dataset; \
+x, y = get_seed_dataset(); \
+assert len(x) == len(y) and len(set(y)) == 3; \
+print('[Docker Build] Validated seed examples:', len(x))"
 
 # Expose the Flask port (bound to 0.0.0.0 inside container, locked to 127.0.0.1 on host via docker-compose)
 EXPOSE 5000

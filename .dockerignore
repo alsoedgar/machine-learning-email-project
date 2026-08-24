@@ -22,6 +22,7 @@ dist/
 # Ignore user-generated runtime files (will be regenerated on first launch)
 feedback_log.csv
 model_state.json
+model_state.joblib
 uploads/
 
 # Ignore Docker files (no recursion)

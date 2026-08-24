@@ -1,106 +1,236 @@
-import re
-import math
-import os
-import json
 import csv
-from bs4 import BeautifulSoup
+import hashlib
+import os
+import tempfile
+import time
+from collections import Counter, deque
 
+import joblib
+import sklearn
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedGroupKFold
+from sklearn.pipeline import FeatureUnion, Pipeline
+from sklearn.svm import LinearSVC
+
+
+CLASSES = ("Safe", "Spam", "Malicious")
+MODEL_FORMAT_VERSION = 3
 
 
 class NaiveBayesClassifier:
-    """A pure-Python text classifier using Naive Bayes bag-of-words (Safe, Spam, Malicious)."""
+    """Compatibility wrapper around the upgraded local TF-IDF classifier.
+
+    The historic class name is retained so existing callers keep working. The
+    implementation combines word and character n-grams with a calibrated linear
+    support-vector classifier. It is substantially more robust to unseen words,
+    obfuscated brands, and class imbalance than the previous hand-written NB.
+    """
+
     def __init__(self):
-        self.vocabulary = set()
-        self.class_counts = {"Safe": 0, "Spam": 0, "Malicious": 0}
-        self.word_counts = {"Safe": {}, "Spam": {}, "Malicious": {}}
-        self.total_words = {"Safe": 0, "Spam": 0, "Malicious": 0}
-        
-    def _tokenize(self, text):
-        """Simplistic tokenizer: strips HTML tags, lowercase, splits into alphanumeric words > 2 chars."""
-        # Sanitize data: remove HTML tags using a regex to reduce training noise
-        text = re.sub(r'<[^>]*>', ' ', text)
-        text = text.lower()
-        words = re.findall(r'[a-z0-9]{3,}', text)
-        
-        # Generate bigrams to capture phrase context (e.g. "action required")
-        bigrams = []
-        for i in range(len(words) - 1):
-            bigrams.append(f"{words[i]}_{words[i+1]}")
-            
-        return words + bigrams
+        self.pipeline = None
+        self.class_counts = {label: 0 for label in CLASSES}
+        self.dataset_hash = None
+        self.seed_dataset_hash = None
+
+    @staticmethod
+    def _normalized_text(text):
+        return " ".join(str(text or "").split()).casefold()
+
+    @classmethod
+    def _deduplicate(cls, emails, labels):
+        records = {}
+        conflicts = set()
+        for text, label in zip(emails, labels):
+            if label not in CLASSES:
+                continue
+            normalized = cls._normalized_text(text)
+            if not normalized:
+                continue
+            digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+            if digest in records and records[digest][1] != label:
+                conflicts.add(digest)
+                continue
+            records.setdefault(digest, (str(text), label))
+
+        clean = [value for digest, value in records.items() if digest not in conflicts]
+        return [value[0] for value in clean], [value[1] for value in clean]
+
+    @classmethod
+    def calculate_dataset_hash(cls, emails, labels):
+        clean_emails, clean_labels = cls._deduplicate(emails, labels)
+        digest = hashlib.sha256()
+        pairs = sorted(
+            zip(clean_emails, clean_labels),
+            key=lambda item: (item[1], cls._normalized_text(item[0])),
+        )
+        for text, label in pairs:
+            digest.update(label.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(cls._normalized_text(text).encode("utf-8"))
+            digest.update(b"\0")
+        return digest.hexdigest()
+
+    @classmethod
+    def _build_pipeline(cls, emails, labels):
+        features = FeatureUnion([
+            (
+                "word",
+                TfidfVectorizer(
+                    analyzer="word",
+                    ngram_range=(1, 2),
+                    sublinear_tf=True,
+                    strip_accents="unicode",
+                    min_df=1,
+                    max_features=40_000,
+                ),
+            ),
+            (
+                "character",
+                TfidfVectorizer(
+                    analyzer="char_wb",
+                    ngram_range=(3, 5),
+                    sublinear_tf=True,
+                    min_df=1,
+                    max_features=40_000,
+                ),
+            ),
+        ])
+        # Keep campaigns sharing the same normalized subject inside one
+        # calibration fold. This avoids calibrating on a duplicate campaign and
+        # then validating its probabilities on a near-identical message.
+        groups = []
+        groups_by_class = {label: set() for label in set(labels)}
+        for text, label in zip(emails, labels):
+            subject = cls._normalized_text(str(text).split("\n", 1)[0])
+            group = subject or hashlib.sha256(
+                cls._normalized_text(text).encode("utf-8")
+            ).hexdigest()
+            groups.append(group)
+            groups_by_class[label].add(group)
+
+        calibration_folds = min(3, *(len(values) for values in groups_by_class.values()))
+        if calibration_folds >= 2:
+            splitter = StratifiedGroupKFold(
+                n_splits=calibration_folds,
+                shuffle=True,
+                random_state=42,
+            )
+            calibration_cv = list(splitter.split(emails, labels, groups))
+            classifier = CalibratedClassifierCV(
+                LinearSVC(C=1.0, class_weight="balanced", random_state=42),
+                method="sigmoid",
+                cv=calibration_cv,
+            )
+        else:
+            # Very small third-party callers may not have two campaign groups
+            # per class. Logistic regression still supplies honest probabilities
+            # without requiring a separate calibration fold.
+            classifier = LogisticRegression(
+                C=2.0,
+                class_weight="balanced",
+                max_iter=1_500,
+                random_state=42,
+            )
+        return Pipeline([("features", features), ("classifier", classifier)])
 
     def train(self, emails, labels):
-        self.__init__()
-        for email_text, label in zip(emails, labels):
-            if label not in self.class_counts:
-                self.class_counts[label] = 0
-                self.word_counts[label] = {}
-                self.total_words[label] = 0
-            self.class_counts[label] += 1
-            words = self._tokenize(email_text)
-            for w in words:
-                self.vocabulary.add(w)
-                self.word_counts[label][w] = self.word_counts[label].get(w, 0) + 1
-                self.total_words[label] += 1
-                
+        clean_emails, clean_labels = self._deduplicate(emails, labels)
+        if len(set(clean_labels)) < 2:
+            raise ValueError("Training requires at least two non-empty label classes")
+
+        candidate = self._build_pipeline(clean_emails, clean_labels)
+        candidate.fit(clean_emails, clean_labels)
+
+        # Swap only after a successful fit so predictions never see a partial model.
+        self.pipeline = candidate
+        counts = Counter(clean_labels)
+        self.class_counts = {label: counts.get(label, 0) for label in CLASSES}
+        self.dataset_hash = self.calculate_dataset_hash(clean_emails, clean_labels)
+
     def predict(self, text):
-        words = self._tokenize(text)
-        total_emails = sum(self.class_counts.values())
-        if total_emails == 0:
-            return "Safe", 0.5, {"Safe": 0.5, "Spam": 0.25, "Malicious": 0.25}
-            
-        priors = {}
-        for cls in ["Safe", "Spam", "Malicious"]:
-            prior = self.class_counts.get(cls, 0) / total_emails
-            if prior == 0:
-                prior = 0.01
-            priors[cls] = prior
-            
-        log_probs = {}
-        for cls in ["Safe", "Spam", "Malicious"]:
-            log_probs[cls] = math.log(priors[cls])
-            
-        vocab_size = len(self.vocabulary)
-        
-        for w in words:
-            for cls in ["Safe", "Spam", "Malicious"]:
-                word_count = self.word_counts.get(cls, {}).get(w, 0)
-                total_cls_words = self.total_words.get(cls, 0)
-                
-                p_w_cls = (word_count + 1) / (total_cls_words + vocab_size + 1)
-                log_probs[cls] += math.log(p_w_cls)
-                
-        # Safe normalized probability calculations (softmax exponentiation)
-        max_log = max(log_probs.values())
-        exp_probs = {cls: math.exp(max(-50, min(50, log_p - max_log))) for cls, log_p in log_probs.items()}
-        sum_exp = sum(exp_probs.values())
-        probs = {cls: exp_probs[cls] / sum_exp if sum_exp > 0 else 0.33 for cls in ["Safe", "Spam", "Malicious"]}
-        
-        pred_class = max(probs, key=probs.get)
-        confidence = probs[pred_class]
-        
-        return pred_class, confidence, probs
+        if self.pipeline is None:
+            raise RuntimeError("Classifier is not trained")
+
+        predicted = str(self.pipeline.predict([str(text or "")])[0])
+        raw = self.pipeline.predict_proba([str(text or "")])[0]
+        trained_classes = [str(label) for label in self.pipeline.classes_]
+        probs = {label: 0.0 for label in CLASSES}
+        for label, value in zip(trained_classes, raw):
+            if label in probs:
+                probs[label] = float(value)
+
+        total = sum(probs.values())
+        if total <= 0:
+            raise RuntimeError("Classifier returned invalid probabilities")
+        probs = {label: value / total for label, value in probs.items()}
+        return predicted, probs[predicted], probs
 
     def save(self, filepath):
-        state = {
-            'vocabulary': list(self.vocabulary),
-            'class_counts': self.class_counts,
-            'word_counts': self.word_counts,
-            'total_words': self.total_words
-        }
-        with open(filepath, 'w', encoding='utf-8') as f:
-            json.dump(state, f, indent=2)
+        if self.pipeline is None:
+            raise RuntimeError("Cannot save an untrained classifier")
 
-    def load(self, filepath):
+        directory = os.path.dirname(os.path.abspath(filepath))
+        os.makedirs(directory, exist_ok=True)
+        payload = {
+            "model_format_version": MODEL_FORMAT_VERSION,
+            "sklearn_version": sklearn.__version__,
+            "dataset_hash": self.dataset_hash,
+            "seed_dataset_hash": self.seed_dataset_hash,
+            "class_counts": self.class_counts,
+            "pipeline": self.pipeline,
+        }
+
+        fd, temp_path = tempfile.mkstemp(
+            prefix="email-assessor-model-", suffix=".tmp", dir=directory
+        )
+        os.close(fd)
+        try:
+            joblib.dump(payload, temp_path, compress=3)
+            # Windows indexers and sync clients can briefly hold a newly
+            # written file. Keep the update atomic, but tolerate that narrow
+            # transient lock rather than failing an otherwise valid retrain.
+            for attempt in range(5):
+                try:
+                    os.replace(temp_path, filepath)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.05 * (2 ** attempt))
+        finally:
+            if os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    # A sync/indexing process may still have the abandoned
+                    # temporary file open. It is never used as model state.
+                    pass
+
+    def load(self, filepath, expected_dataset_hash=None):
         if not os.path.exists(filepath):
             return False
         try:
-            with open(filepath, 'r', encoding='utf-8') as f:
-                state = json.load(f)
-            self.vocabulary = set(state['vocabulary'])
-            self.class_counts = state['class_counts']
-            self.word_counts = state['word_counts']
-            self.total_words = state['total_words']
+            payload = joblib.load(filepath)
+            if not isinstance(payload, dict):
+                return False
+            if payload.get("model_format_version") != MODEL_FORMAT_VERSION:
+                return False
+            if payload.get("sklearn_version") != sklearn.__version__:
+                return False
+            persisted_seed_hash = payload.get("seed_dataset_hash") or payload.get("dataset_hash")
+            if expected_dataset_hash and persisted_seed_hash != expected_dataset_hash:
+                return False
+            pipeline = payload.get("pipeline")
+            if not hasattr(pipeline, "predict") or not hasattr(pipeline, "predict_proba"):
+                return False
+
+            self.pipeline = pipeline
+            self.dataset_hash = payload.get("dataset_hash")
+            self.seed_dataset_hash = payload.get("seed_dataset_hash")
+            counts = payload.get("class_counts", {})
+            self.class_counts = {label: int(counts.get(label, 0)) for label in CLASSES}
             return True
         except Exception:
             return False
@@ -108,39 +238,36 @@ class NaiveBayesClassifier:
     def train_on_feedback(self, feedback_csv_path, model_path, seed_emails, seed_labels):
         if not os.path.exists(feedback_csv_path):
             return False
-            
-        emails = []
-        labels = []
-        
-        # Access control: Restrict file permissions locally on POSIX systems
+
+        feedback_records = deque(maxlen=5_000)
         try:
-            if hasattr(os, 'chmod'):
+            if hasattr(os, "chmod"):
                 os.chmod(feedback_csv_path, 0o600)
         except Exception:
             pass
 
         try:
-            with open(feedback_csv_path, 'r', encoding='utf-8') as f:
-                reader = csv.DictReader(f)
-                required_cols = {'body_text', 'subject', 'human_verdict'}
-                if not required_cols.issubset(set(reader.fieldnames or [])):
-                    return False  # Validation check failed (corrupted or tampered file schema)
+            with open(feedback_csv_path, "r", encoding="utf-8") as feedback_file:
+                reader = csv.DictReader(feedback_file)
+                required = {"body_text", "subject", "human_verdict"}
+                if not required.issubset(set(reader.fieldnames or [])):
+                    return False
                 for row in reader:
-                    verdict = row['human_verdict']
-                    if verdict not in {"Safe", "Spam", "Malicious"}:
-                        continue  # Validation of label class integrity
-                    cleaned_body = row['body_text'].replace(' [NEWLINE] ', '\n')
-                    emails.append(row['subject'] + "\n" + cleaned_body)
-                    labels.append(verdict)
+                    verdict = row.get("human_verdict", "")
+                    if verdict not in CLASSES:
+                        continue
+                    subject = row.get("subject", "")[:2_000]
+                    body = row.get("body_text", "").replace(" [NEWLINE] ", "\n")[:1_000_000]
+                    feedback_records.append((subject + "\n" + body, verdict))
         except Exception:
             return False
-            
-        if not emails:
+
+        if not feedback_records:
             return False
-            
-        all_emails = seed_emails + emails
-        all_labels = seed_labels + labels
-        
-        self.train(all_emails, all_labels)
+
+        emails = [record[0] for record in feedback_records]
+        labels = [record[1] for record in feedback_records]
+        self.train(list(seed_emails) + emails, list(seed_labels) + labels)
+        self.seed_dataset_hash = self.calculate_dataset_hash(seed_emails, seed_labels)
         self.save(model_path)
         return True

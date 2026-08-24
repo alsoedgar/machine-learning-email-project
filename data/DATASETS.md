@@ -9,11 +9,13 @@ examples, improving detection accuracy.
 
 | File | Rows | Source | Notes |
 |---|---|---|---|
-| `data/seed_dataset.json` | 560 | Manual + CEAS_08 sample + kuladeep sample | Pre-merged, ready to use |
+| `data/seed_dataset.json` | 773 raw / 494 deduplicated | Manual + CEAS_08 sample + kuladeep sample + curated synthetic Spam | Pre-merged, ready to use |
 | `data/ceas08_sample.csv` | 350 | CEAS_08 (2008 Spam Conference) | 175 safe + 175 phishing |
 | `data/kuladeep_sample.csv` | 51 | Synthetic phishing examples | 25 phishing + 26 legitimate |
 
-**Estimated accuracy with bundled data: ~88%** 
+**Current grouped evaluation: 95.8% ± 0.4% accuracy and 92.7% ± 0.9% macro-F1.**
+
+The bundled Spam class includes 61 varied synthetic commercial/bulk-mail examples covering retail promotions, B2B outreach, finance, wellness, SEO, training, travel, entertainment, and home services. They contain no confidential or copied personal email. Because synthetic coverage is not an independent benchmark, validate future releases against a current real-world holdout corpus before making production claims.
 
 ---
 
@@ -98,7 +100,7 @@ python data\download_and_train.py --retrain
 | Training Examples | Estimated CV Accuracy | Notes |
 |---|---|---|
 | 42 (original) | ~63% | Overfit on tiny set — real accuracy worse |
-| 560 (bundled) | **~88%** | Current state after setup |
+| 773 raw / 494 unique (bundled) | **95.8% ± 0.4%** | Subject-grouped 5×5 evaluation; 92.7% ± 0.9% macro-F1 |
 | ~3,500 (+ Tier 2) | ~90–92% | Full CEAS_08 download |
 | ~13,500 (+ Tier 3) | ~92–94% | + Full kuladeep19 |
 | ~40,000+ (all sources) | ~93–96% | All datasets combined |

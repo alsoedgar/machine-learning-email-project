@@ -47,6 +47,7 @@ pip-delete-this-directory.txt
 *.log
 feedback_log.csv
 model_state.json
+model_state.joblib
 uploads/
 temp_screenshots/
 static/screenshots/

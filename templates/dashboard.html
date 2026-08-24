@@ -4,18 +4,11 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Email Assessor - Dashboard</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
     <!-- Updated path to point to your Flask static directory -->
-    <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}?v=2">
+    <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}?v=3">
     <link rel="shortcut icon" href="{{ url_for('static', filename='icon.png') }}" type="image/png">
-    <!-- Prevent any links or scripts from opening new browser tabs/windows -->
+    <!-- Keep dashboard links in the local application window. -->
     <base target="_self">
-    <script>
-        // Block any accidental window.open() calls from opening the user's default browser
-        window.open = function() { console.warn('Blocked external window.open call'); return null; };
-    </script>
 </head>
 <body>
 
@@ -33,20 +26,20 @@
         <!-- Left Column (Navigation Sidebar on Desktop) -->
         <div class="content-body" id="leftColumn">
             <!-- Navigation Sidebar stays in sidebar. Welcome banner and stats are inside Assess Tab -->
-            <div class="nav-bar">
-                <button class="nav-item active" id="tabAssess">
+            <div class="nav-bar" role="tablist" aria-label="Dashboard sections">
+                <button class="nav-item active" id="tabAssess" type="button" role="tab" aria-selected="true" aria-controls="assessTabContent">
                     <span class="nav-icon">
                         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><line x1="9" y1="9" x2="15" y2="9"/><line x1="9" y1="13" x2="15" y2="13"/><line x1="9" y1="17" x2="13" y2="17"/></svg>
                     </span>
                     <span>Assess</span>
                 </button>
-                <button class="nav-item" id="tabHistory">
+                <button class="nav-item" id="tabHistory" type="button" role="tab" aria-selected="false" aria-controls="historyTabContent">
                     <span class="nav-icon">
                         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
                     </span>
                     <span>History</span>
                 </button>
-                <button class="nav-item" id="tabSettings">
+                <button class="nav-item" id="tabSettings" type="button" role="tab" aria-selected="false" aria-controls="settingsTabContent">
                     <span class="nav-icon">
                         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
                     </span>
@@ -59,7 +52,7 @@
         <div class="content-body" id="rightColumn">
             
             <!-- Main Assess Workspace -->
-            <div id="assessTabContent" style="display: flex; flex-direction: column; gap: 1.5rem;">
+            <div id="assessTabContent" role="tabpanel" aria-labelledby="tabAssess" style="display: flex; flex-direction: column; gap: 1.5rem;">
                 
                 <!-- Brand Welcome description (Spans full-width above columns) -->
                 <div class="hero">
@@ -76,13 +69,14 @@
                         <div class="card">
                             <div class="card-header">
                                 <span class="card-title">Email Assessment</span>
-                                <button class="upload-btn" id="uploadBtn">
+                                <button class="upload-btn" id="uploadBtn" type="button">
                                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/></svg>
                                     Upload Email File
                                 </button>
-                                <input type="file" id="fileInput" accept=".eml,.txt,.msg,.mbox,*" style="display: none;">
+                                <input type="file" id="fileInput" accept=".eml,.txt,message/rfc822,text/plain" style="display: none;">
                             </div>
                             
+                            <label class="sr-only" for="emailInput">Email content to assess</label>
                             <textarea id="emailInput" placeholder="Paste email content, headers, or suspicious URLs here for deep analysis..."></textarea>
                             
                             <div style="display: flex; justify-content: space-between; align-items: center; font-size: 0.75rem; color: var(--text-muted);">
@@ -128,9 +122,9 @@
                                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem; gap: 0.5rem; flex-wrap: wrap;">
                                     <span class="forensic-title" style="margin: 0;">Email Sandbox Viewer</span>
                                     <!-- Tab Toggles -->
-                                    <div style="display: flex; gap: 0.25rem; background: var(--review-panel-bg); padding: 0.2rem; border-radius: 6px; border: 1px solid var(--border-light);">
-                                        <button id="btnViewAnnotated" style="background: var(--card-bg); border: none; padding: 0.25rem 0.5rem; border-radius: 4px; font-size: 0.7rem; font-weight: 600; cursor: pointer; color: var(--text-main); transition: background-color 0.2s; outline: none;">Annotated Text</button>
-                                        <button id="btnViewVisual" style="background: transparent; border: none; padding: 0.25rem 0.5rem; border-radius: 4px; font-size: 0.7rem; font-weight: 500; cursor: pointer; color: var(--text-muted); transition: background-color 0.2s; outline: none;">Visual Preview</button>
+                                    <div role="tablist" aria-label="Email preview views" style="display: flex; gap: 0.25rem; background: var(--review-panel-bg); padding: 0.2rem; border-radius: 6px; border: 1px solid var(--border-light);">
+                                        <button id="btnViewAnnotated" type="button" role="tab" aria-selected="true" aria-controls="forensicBody" style="background: var(--card-bg); border: none; padding: 0.25rem 0.5rem; border-radius: 4px; font-size: 0.7rem; font-weight: 600; cursor: pointer; color: var(--text-main); transition: background-color 0.2s; outline: none;">Annotated Text</button>
+                                        <button id="btnViewVisual" type="button" role="tab" aria-selected="false" aria-controls="visualSandboxContainer" style="background: transparent; border: none; padding: 0.25rem 0.5rem; border-radius: 4px; font-size: 0.7rem; font-weight: 500; cursor: pointer; color: var(--text-muted); transition: background-color 0.2s; outline: none;">Visual Preview</button>
                                     </div>
                                 </div>
                                 
@@ -143,13 +137,13 @@
                                 </div>
 
                                 <!-- Annotated Text View container -->
-                                <div class="forensic-body" id="forensicBody">
+                                <div class="forensic-body" id="forensicBody" role="tabpanel" aria-labelledby="btnViewAnnotated">
                                     <!-- Populated dynamically -->
                                 </div>
 
                                 <!-- Visual HTML sandbox iframe (strictly sandboxed!) -->
-                                <div id="visualSandboxContainer" style="display: none; border-radius: 8px; overflow: hidden; border: 1px solid var(--border-light); background: white;">
-                                    <iframe id="visualSandboxIframe" sandbox="allow-same-origin" style="width: 100%; height: 350px; border: none; display: block; background: #ffffff;"></iframe>
+                                <div id="visualSandboxContainer" role="tabpanel" aria-labelledby="btnViewVisual" aria-hidden="true" style="display: none; border-radius: 8px; overflow: hidden; border: 1px solid var(--border-light); background: white;">
+                                    <iframe id="visualSandboxIframe" sandbox="" title="Sanitized visual email preview" referrerpolicy="no-referrer" loading="lazy" style="width: 100%; height: 350px; border: none; display: block; background: #ffffff;"></iframe>
                                 </div>
                             </div>
                         </div>
@@ -166,16 +160,16 @@
                             </div>
 
                             <!-- Results Sub-Tab Navigation -->
-                            <div class="results-tab-bar" style="display: flex; gap: 0.25rem; background: var(--review-panel-bg); padding: 0.2rem; border-radius: 8px; border: 1px solid var(--border-light); margin-bottom: 1.25rem;">
-                                <button class="results-tab-btn active" id="btnResTabForensics" style="flex: 1; text-align: center; border: none; background: var(--card-bg); padding: 0.4rem; border-radius: 6px; font-size: 0.75rem; font-weight: 600; cursor: pointer; color: var(--text-main); transition: all 0.2s; outline: none;">Forensics</button>
-                                <button class="results-tab-btn" id="btnResTabOrigin" style="flex: 1; text-align: center; border: none; background: transparent; padding: 0.4rem; border-radius: 6px; font-size: 0.75rem; font-weight: 500; cursor: pointer; color: var(--text-muted); transition: all 0.2s; outline: none;">Sender Origin</button>
-                                <button class="results-tab-btn" id="btnResTabLinks" style="flex: 1; text-align: center; border: none; background: transparent; padding: 0.4rem; border-radius: 6px; font-size: 0.75rem; font-weight: 500; cursor: pointer; color: var(--text-muted); transition: all 0.2s; outline: none;">Link Previews</button>
+                            <div class="results-tab-bar" role="tablist" aria-label="Analysis result views" style="display: flex; gap: 0.25rem; background: var(--review-panel-bg); padding: 0.2rem; border-radius: 8px; border: 1px solid var(--border-light); margin-bottom: 1.25rem;">
+                                <button class="results-tab-btn active" id="btnResTabForensics" type="button" role="tab" aria-selected="true" aria-controls="resultsForensics" style="flex: 1; text-align: center; border: none; background: var(--card-bg); padding: 0.4rem; border-radius: 6px; font-size: 0.75rem; font-weight: 600; cursor: pointer; color: var(--text-main); transition: all 0.2s; outline: none;">Forensics</button>
+                                <button class="results-tab-btn" id="btnResTabOrigin" type="button" role="tab" aria-selected="false" aria-controls="resultsOrigin" style="flex: 1; text-align: center; border: none; background: transparent; padding: 0.4rem; border-radius: 6px; font-size: 0.75rem; font-weight: 500; cursor: pointer; color: var(--text-muted); transition: all 0.2s; outline: none;">Sender Origin</button>
+                                <button class="results-tab-btn" id="btnResTabLinks" type="button" role="tab" aria-selected="false" aria-controls="resultsLinks" style="flex: 1; text-align: center; border: none; background: transparent; padding: 0.4rem; border-radius: 6px; font-size: 0.75rem; font-weight: 500; cursor: pointer; color: var(--text-muted); transition: all 0.2s; outline: none;">Link Previews</button>
                             </div>
 
                             <!-- TAB 1: FORENSICS -->
-                            <div id="resultsForensics">
+                            <div id="resultsForensics" role="tabpanel" aria-labelledby="btnResTabForensics">
                                 <!-- Score ring gauge -->
-                                <div class="gauge-container">
+                                <div class="gauge-container" id="safetyGauge" role="img" aria-label="Safety score: 0 out of 100">
                                     <svg class="gauge-svg" viewBox="0 0 100 100">
                                         <circle cx="50" cy="50" r="40" class="gauge-circle gauge-bg" />
                                         <circle cx="50" cy="50" r="40" class="gauge-circle gauge-fg" id="scoreCircle" />
@@ -233,40 +227,40 @@
                             </div>
 
                             <!-- TAB 2: SENDER ORIGIN -->
-                            <div id="resultsOrigin" style="display: none;">
+                            <div id="resultsOrigin" role="tabpanel" aria-labelledby="btnResTabOrigin" style="display: none;">
                                 <div style="font-size: 0.8rem; display: flex; flex-direction: column; gap: 0.6rem; padding-top: 0.25rem;">
                                     <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-light); padding-bottom: 0.4rem;">
                                         <span style="color: var(--text-muted); font-weight: 500;">Origin IP Address</span>
                                         <span id="originIP" style="font-family: 'JetBrains Mono', monospace; font-weight: 600; color: var(--text-main); background: var(--review-panel-bg); padding: 0.15rem 0.4rem; border-radius: 4px; border: 1px solid var(--border-light);">0.0.0.0</span>
                                     </div>
                                     <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-light); padding-bottom: 0.4rem;">
-                                        <span style="color: var(--text-muted); font-weight: 500;">Geographic Origin</span>
+                                        <span style="color: var(--text-muted); font-weight: 500;">Routing Context</span>
                                         <span id="originLocation" style="font-weight: 600; color: var(--text-main);">Unknown</span>
                                     </div>
                                     <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-light); padding-bottom: 0.4rem; gap: 1rem;">
-                                        <span style="color: var(--text-muted); font-weight: 500;">ISP / Provider</span>
+                                        <span style="color: var(--text-muted); font-weight: 500;">ISP / Provider Lookup</span>
                                         <span id="originISP" style="font-weight: 600; color: var(--text-main); text-align: right; word-break: break-word;">Unknown</span>
                                     </div>
                                     <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-light); padding-bottom: 0.4rem;">
-                                        <span style="color: var(--text-muted); font-weight: 500;">VPN / Proxy IP</span>
-                                        <span id="originVPN" style="font-weight: 600; color: var(--text-main);">No</span>
+                                        <span style="color: var(--text-muted); font-weight: 500;">VPN / Proxy Lookup</span>
+                                        <span id="originVPN" style="font-weight: 600; color: var(--text-main);">Not checked</span>
                                     </div>
                                     <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-light); padding-bottom: 0.4rem;">
-                                        <span style="color: var(--text-muted); font-weight: 500;">Datacenter Hosting</span>
-                                        <span id="originHosting" style="font-weight: 600; color: var(--text-main);">No</span>
+                                        <span style="color: var(--text-muted); font-weight: 500;">Hosting Lookup</span>
+                                        <span id="originHosting" style="font-weight: 600; color: var(--text-main);">Not checked</span>
                                     </div>
                                     <div style="display: flex; justify-content: space-between; align-items: center;">
                                         <span style="color: var(--text-muted); font-weight: 500;">Whitelist Alignment</span>
                                         <span id="whitelistStatus" style="font-weight: 600; font-size: 0.75rem;">Not Whitelisted</span>
                                     </div>
                                     <div id="originWarning" style="margin-top: 0.5rem; display: none; padding: 0.5rem; border-radius: 6px; font-weight: 600; font-size: 0.75rem; text-align: center;">
-                                        <!-- Dynamic warning status (Red for Nigeria, etc.) -->
+                                        <!-- Dynamic routing-context notice -->
                                     </div>
                                 </div>
                             </div>
 
                             <!-- TAB 3: LINK PREVIEWS -->
-                            <div id="resultsLinks" style="display: none;">
+                            <div id="resultsLinks" role="tabpanel" aria-labelledby="btnResTabLinks" style="display: none;">
                                 <div class="traced-links-grid" id="tracedLinksGrid" style="padding-top: 0.25rem;">
                                     <!-- Dynamically populated traced link thumbnails and chains -->
                                 </div>
@@ -288,7 +282,7 @@
             </div>
 
             <!-- History View Tab (Hidden by default) -->
-            <div id="historyTabContent" class="card tab-hidden">
+            <div id="historyTabContent" class="card tab-hidden" role="tabpanel" aria-labelledby="tabHistory" aria-hidden="true">
                 <div class="card-header">
                     <span class="card-title">Analyst Feedback Log</span>
                     <button class="btn-clear-all-link" id="clearAllLogsBtn">Clear All</button>
@@ -315,18 +309,18 @@
             </div>
 
             <!-- Settings / Model View Tab (Hidden by default) -->
-            <div id="settingsTabContent" class="card tab-hidden">
+            <div id="settingsTabContent" class="card tab-hidden" role="tabpanel" aria-labelledby="tabSettings" aria-hidden="true">
                 <div class="card-header">
                     <span class="card-title">Retraining & Classifier Settings</span>
                 </div>
                 
                 <!-- Appearance Switcher -->
                 <div class="switch-container">
-                    <div class="switch-label-group">
+                    <label class="switch-label-group" for="darkModeToggle">
                         <span class="switch-title">Dark Mode</span>
                         <span class="switch-subtitle">Toggle dark theme colors on/off</span>
-                    </div>
-                    <input type="checkbox" id="darkModeToggle" class="switch-input">
+                    </label>
+                    <input type="checkbox" id="darkModeToggle" class="switch-input" aria-label="Dark Mode">
                 </div>
 
                 <p style="font-size: 0.8rem; color: var(--text-muted); line-height: 1.45; margin-top: 0.5rem;">
@@ -343,11 +337,12 @@
 
                 <h3 style="font-size: 0.95rem; font-weight: 600; margin-bottom: 0.25rem;">Sender Domain Whitelist</h3>
                 <p style="font-size: 0.75rem; color: var(--text-muted); line-height: 1.45; margin-bottom: 1rem;">
-                    Exempt safe automated senders or infrastructure domains (e.g. <code>outlook.com</code>, <code>microsoft.com</code>) from triggering sender domain mismatches.
+                    Exempt only a private domain your organization controls (e.g. <code>alerts.your-company.com</code>) from sender/link mismatch checks. This exemption is domain-wide; never whitelist public mailbox providers.
                 </p>
 
+                <label class="sr-only" for="whitelistInput">Sender domain to whitelist</label>
                 <div style="display: flex; gap: 0.75rem; margin-bottom: 1rem;">
-                    <input type="text" id="whitelistInput" placeholder="e.g. outlook.com" style="flex-grow: 1; padding: 0.5rem 0.75rem; border: 1px solid var(--border-light); border-radius: 8px; background: var(--review-panel-bg); color: var(--text-main); font-size: 0.85rem; outline: none; transition: border-color 0.3s;">
+                    <input type="text" id="whitelistInput" placeholder="e.g. alerts.your-company.com" style="flex-grow: 1; padding: 0.5rem 0.75rem; border: 1px solid var(--border-light); border-radius: 8px; background: var(--review-panel-bg); color: var(--text-main); font-size: 0.85rem; outline: none; transition: border-color 0.3s;">
                     <button class="btn-assess" id="addWhitelistBtn" style="padding: 0.5rem 1rem; width: auto; font-size: 0.8rem; margin: 0;">Add Domain</button>
                 </div>
 
@@ -361,7 +356,7 @@
     </div>
 
     <!-- Screenshot Sandbox Modal -->
-    <div id="screenshotModal" class="modal-overlay">
+    <div id="screenshotModal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="screenshotModalTitle" aria-hidden="true" tabindex="-1">
         <div class="modal-container">
             <div class="modal-header">
                 <div class="modal-title">
@@ -370,9 +365,9 @@
                         <circle cx="9" cy="9" r="2"/>
                         <path d="M21 15l-3.08-3.08a2 2 0 0 0-2.83 0L12 15l-4-4-5 5"/>
                     </svg>
-                    <span>Isolated Screenshot Sandbox</span>
+                    <span id="screenshotModalTitle">Isolated Screenshot Sandbox</span>
                 </div>
-                <button class="modal-close" id="modalCloseBtn">
+                <button class="modal-close" id="modalCloseBtn" type="button" aria-label="Close screenshot sandbox">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
                         <line x1="18" y1="6" x2="6" y2="18"/>
                         <line x1="6" y1="6" x2="18" y2="18"/>
@@ -386,7 +381,7 @@
     </div>
 
     <!-- Link Trace Modal -->
-    <div id="linkTraceModal" class="modal-overlay">
+    <div id="linkTraceModal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="linkTraceModalTitle" aria-hidden="true" tabindex="-1">
         <div class="modal-container modal-wide">
             <div class="modal-header">
                 <div class="modal-title">
@@ -394,9 +389,9 @@
                         <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
                         <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
                     </svg>
-                    <span>Deep Link & Redirect Tracker</span>
+                    <span id="linkTraceModalTitle">Deep Link & Redirect Tracker</span>
                 </div>
-                <button class="modal-close" id="linkTraceCloseBtn">
+                <button class="modal-close" id="linkTraceCloseBtn" type="button" aria-label="Close link tracker">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
                         <line x1="18" y1="6" x2="6" y2="18"/>
                         <line x1="6" y1="6" x2="18" y2="18"/>
@@ -410,9 +405,9 @@
     </div>
 
     <!-- Screenshot Lightbox Modal -->
-    <div id="screenshotLightboxModal" class="modal-overlay">
+    <div id="screenshotLightboxModal" class="modal-overlay" role="dialog" aria-modal="true" aria-label="Screenshot preview" aria-hidden="true" tabindex="-1">
         <div class="lightbox-container">
-            <button class="lightbox-close" id="lightboxCloseBtn" title="Close Lightbox">
+            <button class="lightbox-close" id="lightboxCloseBtn" type="button" title="Close Lightbox" aria-label="Close screenshot preview">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
                     <line x1="18" y1="6" x2="6" y2="18"/>
                     <line x1="6" y1="6" x2="18" y2="18"/>
@@ -424,14 +419,14 @@
     </div>
 
     <!-- Document Level Overlay Tooltip -->
-    <div id="globalTooltip" class="global-tooltip"></div>
+    <div id="globalTooltip" class="global-tooltip" role="tooltip"></div>
 
     <!-- Notification Toast (No Emojis) -->
-    <div class="toast" id="toast">
+    <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true">
         <span id="toastMsg"></span>
     </div>
 
     <!-- Updated path to point to your Flask static directory -->
-    <script src="{{ url_for('static', filename='dashboard.js') }}?v=2" defer></script>
+    <script src="{{ url_for('static', filename='dashboard.js') }}?v=3" defer></script>
 </body>
 </html>

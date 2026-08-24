@@ -2,9 +2,51 @@ import re
 import email
 import email.header
 import hashlib
-from urllib.parse import urlparse
-from bs4 import BeautifulSoup
-import re
+import base64
+from bs4 import BeautifulSoup, Comment
+
+
+MAX_INLINE_PREVIEW_BYTES = 2 * 1024 * 1024
+
+
+def _decode_text(payload, charset):
+    """Decode a MIME text payload without failing on bogus charset labels."""
+    if not payload:
+        return ''
+    for encoding in (charset, 'utf-8', 'latin-1'):
+        if not encoding:
+            continue
+        try:
+            return payload.decode(encoding, errors='replace')
+        except (LookupError, UnicodeError):
+            continue
+    return payload.decode('utf-8', errors='replace')
+
+
+def _decode_header_value(value):
+    """Decode RFC 2047 header fragments without trusting charset labels."""
+    if value is None:
+        return ''
+    try:
+        fragments = email.header.decode_header(str(value))
+    except Exception:
+        return str(value)
+    decoded = []
+    for fragment, encoding in fragments:
+        if isinstance(fragment, bytes):
+            decoded.append(_decode_text(fragment, encoding))
+        else:
+            decoded.append(str(fragment))
+    return ''.join(decoded)
+
+
+def _looks_executable(payload):
+    """Recognize common native executable headers without retaining payloads."""
+    return bool(payload) and (
+        payload.startswith(b'MZ')
+        or payload.startswith(b'\x7fELF')
+        or payload.startswith((b'\xfe\xed\xfa\xce', b'\xfe\xed\xfa\xcf', b'\xcf\xfa\xed\xfe'))
+    )
 
 def sanitize_input(input_text):
     # Remove any HTML tags
@@ -25,23 +67,21 @@ class EmailParser:
         
         subject = msg.get('Subject', '')
         # Decode subject if needed
-        decoded_subject = ""
-        for part, encoding in email.header.decode_header(subject):
-            if isinstance(part, bytes):
-                decoded_subject += part.decode(encoding or 'utf-8', errors='ignore')
-            else:
-                decoded_subject += part
+        decoded_subject = _decode_header_value(subject)
         
-        sender = msg.get('From', '')
-        recipient = msg.get('To', '')
+        sender = _decode_header_value(msg.get('From', ''))
+        recipient = _decode_header_value(msg.get('To', ''))
         date = msg.get('Date', '')
         
         body_text = ""
         body_html = ""
         attachments = []
+        inline_preview_bytes = 0
         
         if msg.is_multipart():
-            for part in msg.walk():
+            for part_index, part in enumerate(msg.walk()):
+                if part_index >= 500:
+                    break
                 content_type = part.get_content_type()
                 content_disposition = part.get_content_disposition()
                 
@@ -54,41 +94,32 @@ class EmailParser:
                             cid = cid.strip('<> \t\r\n')
                         filename = part.get_filename()
                         if filename:
-                            decoded_filename = ""
-                            for fn_part, encoding in email.header.decode_header(filename):
-                                if isinstance(fn_part, bytes):
-                                    decoded_filename += fn_part.decode(encoding or 'utf-8', errors='ignore')
-                                else:
-                                    decoded_filename += fn_part
-                            filename = decoded_filename
+                            filename = _decode_header_value(filename)
                         else:
                             filename = f"inline_image_{len(attachments) + 1}"
                             
                         sha256 = hashlib.sha256(payload).hexdigest()
                         size = len(payload)
                         
-                        import base64
-                        b64_content = base64.b64encode(payload).decode('utf-8')
-                        data_uri = f"data:{content_type};base64,{b64_content}"
-                        
-                        attachments.append({
+                        attachment = {
                             'filename': filename,
                             'sha256': sha256,
                             'size': size,
                             'cid': cid,
-                            'data_uri': data_uri
-                        })
+                            'content_type': content_type,
+                            'executable_magic': _looks_executable(payload),
+                        }
+                        if size <= MAX_INLINE_PREVIEW_BYTES and inline_preview_bytes + size <= MAX_INLINE_PREVIEW_BYTES:
+                            b64_content = base64.b64encode(payload).decode('utf-8')
+                            attachment['data_uri'] = f"data:{content_type};base64,{b64_content}"
+                            inline_preview_bytes += size
+                        if len(attachments) < 100:
+                            attachments.append(attachment)
                 # Attachment
                 elif content_disposition == 'attachment' or part.get_filename():
                     filename = part.get_filename()
                     if filename:
-                        # Decode filename
-                        decoded_filename = ""
-                        for fn_part, encoding in email.header.decode_header(filename):
-                            if isinstance(fn_part, bytes):
-                                decoded_filename += fn_part.decode(encoding or 'utf-8', errors='ignore')
-                            else:
-                                decoded_filename += fn_part
+                        decoded_filename = _decode_header_value(filename)
                     else:
                         decoded_filename = f"attachment_{len(attachments) + 1}"
                     
@@ -96,43 +127,59 @@ class EmailParser:
                     if payload:
                         sha256 = hashlib.sha256(payload).hexdigest()
                         size = len(payload)
-                        attachments.append({
-                            'filename': decoded_filename,
-                            'sha256': sha256,
-                            'size': size
-                        })
+                        if len(attachments) < 100:
+                            attachments.append({
+                                'filename': decoded_filename,
+                                'sha256': sha256,
+                                'size': size,
+                                'content_type': content_type,
+                                'executable_magic': _looks_executable(payload),
+                            })
                 # Body texts
                 elif content_type == 'text/plain':
                     payload = part.get_payload(decode=True)
                     if payload:
-                        body_text += payload.decode(part.get_content_charset() or 'utf-8', errors='ignore')
+                        body_text += _decode_text(payload, part.get_content_charset())
                 elif content_type == 'text/html':
                     payload = part.get_payload(decode=True)
                     if payload:
-                        body_html += payload.decode(part.get_content_charset() or 'utf-8', errors='ignore')
+                        body_html += _decode_text(payload, part.get_content_charset())
         else:
             content_type = msg.get_content_type()
+            content_disposition = msg.get_content_disposition()
             payload = msg.get_payload(decode=True)
             charset = msg.get_content_charset() or 'utf-8'
             if payload:
-                if content_type == 'text/html':
-                    body_html = payload.decode(charset, errors='ignore')
+                if content_disposition == 'attachment' or msg.get_filename():
+                    filename = _decode_header_value(msg.get_filename()) or 'attachment_1'
+                    attachments.append({
+                        'filename': filename,
+                        'sha256': hashlib.sha256(payload).hexdigest(),
+                        'size': len(payload),
+                        'content_type': content_type,
+                        'executable_magic': _looks_executable(payload),
+                    })
+                elif content_type == 'text/html':
+                    body_html = _decode_text(payload, charset)
                 elif content_type.startswith('image/'):
                     # Single-part inline image
                     cid = msg.get('Content-ID', '').strip('<>')
-                    filename = msg.get_filename() or "inline_image_1"
+                    filename = _decode_header_value(msg.get_filename()) or "inline_image_1"
                     sha256 = hashlib.sha256(payload).hexdigest()
-                    b64_content = base64.b64encode(payload).decode('utf-8')
-                    data_uri = f"data:{content_type};base64,{b64_content}"
-                    attachments.append({
+                    attachment = {
                         'filename': filename,
                         'sha256': sha256,
                         'size': len(payload),
                         'cid': cid,
-                        'data_uri': data_uri
-                    })
+                        'content_type': content_type,
+                        'executable_magic': _looks_executable(payload),
+                    }
+                    if len(payload) <= MAX_INLINE_PREVIEW_BYTES:
+                        b64_content = base64.b64encode(payload).decode('utf-8')
+                        attachment['data_uri'] = f"data:{content_type};base64,{b64_content}"
+                    attachments.append(attachment)
                 else:
-                    body_text = payload.decode(charset, errors='ignore')
+                    body_text = _decode_text(payload, charset)
                     
         # Replace Content-ID (cid:...) references in HTML with local base64 Data URIs
         if body_html:
@@ -142,8 +189,30 @@ class EmailParser:
                     body_html = body_html.replace(f"cid:{att['cid']}", att['data_uri'])
                     body_html = body_html.replace(f"cid:<{att['cid']}>", att['data_uri'])
                     
-        # Extract links from text and html
+        # Extract indicators before sanitizing the visual preview. If an email only
+        # contains HTML, derive visible text so heuristics and ML do not miss it.
         links = EmailParser.extract_links(body_text, body_html)
+        html_visible_text = ''
+        if body_html:
+            try:
+                soup = BeautifulSoup(body_html, 'html.parser')
+                html_visible_text = soup.get_text(separator='\n', strip=True)
+            except Exception:
+                html_visible_text = ''
+
+        if not body_text.strip() and html_visible_text:
+            body_text = html_visible_text
+
+        plain_normalized = ' '.join(body_text.split()).casefold()
+        html_normalized = ' '.join(html_visible_text.split()).casefold()
+        if not html_normalized or html_normalized in plain_normalized:
+            analysis_text = body_text
+        elif not plain_normalized or plain_normalized in html_normalized:
+            analysis_text = html_visible_text
+        else:
+            analysis_text = body_text + '\n\n' + html_visible_text
+
+        body_html = EmailParser.sanitize_html_preview(body_html)
         
         return {
             'subject': decoded_subject,
@@ -151,10 +220,59 @@ class EmailParser:
             'to': recipient,
             'date': date,
             'body_text': body_text,
+            'analysis_text': analysis_text,
             'body_html': body_html,
             'links': links,
             'attachments': attachments
         }
+
+    @staticmethod
+    def sanitize_html_preview(body_html):
+        """Return inert, offline-safe HTML suitable for the preview iframe."""
+        if not body_html:
+            return ''
+        try:
+            soup = BeautifulSoup(body_html, 'html.parser')
+
+            for comment in soup.find_all(string=lambda value: isinstance(value, Comment)):
+                comment.extract()
+
+            blocked_tags = {
+                'script', 'iframe', 'object', 'embed', 'input', 'button',
+                'textarea', 'select', 'option', 'meta', 'base', 'link', 'style'
+            }
+            for tag in soup.find_all(blocked_tags):
+                tag.decompose()
+
+            # A form's behavior is unsafe, but its child text is still useful
+            # evidence for the analyst. Remove the container without discarding
+            # its visible contents; links are made inert below by stripping href.
+            for tag in soup.find_all('form'):
+                tag.unwrap()
+
+            blocked_attributes = {
+                'href', 'action', 'formaction', 'poster', 'srcset', 'ping',
+                'integrity', 'nonce'
+            }
+            for tag in soup.find_all(True):
+                for attr in list(tag.attrs):
+                    attr_lower = attr.lower()
+                    local_attr = attr_lower.rsplit(':', 1)[-1]
+                    value = tag.attrs.get(attr)
+                    if attr_lower.startswith('on') or local_attr in blocked_attributes:
+                        del tag.attrs[attr]
+                    elif local_attr == 'src':
+                        src = str(value or '').strip().lower()
+                        if not src.startswith('data:image/'):
+                            del tag.attrs[attr]
+                    elif local_attr == 'style':
+                        style = str(value or '')
+                        if re.search(r'url\s*\(|expression\s*\(|@import', style, re.I):
+                            del tag.attrs[attr]
+
+            return str(soup)
+        except Exception:
+            return ''
         
     @staticmethod
     def extract_links(body_text, body_html):
@@ -168,7 +286,9 @@ class EmailParser:
                 soup = BeautifulSoup(body_html, 'html.parser')
                 for a_tag in soup.find_all('a', href=True):
                     url = a_tag['href'].strip()
-                    if not url or url.startswith(('javascript:', 'mailto:', '#')):
+                    if url.startswith('//'):
+                        url = 'https:' + url
+                    if not url.lower().startswith(('http://', 'https://', 'hxxp://', 'hxxps://')):
                         continue
                     if url == "https://aka.ms/LearnAboutSenderIdentification":
                         continue  # Completely ignore automated Microsoft link
@@ -185,8 +305,8 @@ class EmailParser:
                 pass
                 
         # 2. Extract plain text URLs using regex (fallback / supplementary)
-        text_to_scan = body_text + "\n" + (body_html if not body_html else "")
-        url_pattern = re.compile(r'https?://[^\s<>"\']+')
+        text_to_scan = body_text
+        url_pattern = re.compile(r'h(?:tt|xx)p(?:s)?://[^\s<>"\']+', re.I)
         for match in url_pattern.finditer(text_to_scan):
             url = match.group(0).strip()
             if url[-1] in ('.', ',', ';', ')'):
@@ -201,4 +321,4 @@ class EmailParser:
                     'source': 'text'
                 })
                 
-        return links
+        return links[:100]

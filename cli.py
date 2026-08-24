@@ -101,13 +101,17 @@ def analyze_and_report(raw_content, analyzer):
         print(f"{Fore.WHITE}{Style.BRIGHT}Location:  {Fore.CYAN}{result['origin']['location']}")
     
     # Assessment
-    score_pct = result['confidence'] * 100
-    if result['assessment'] == "POTENTIAL PHISHING":
-        print(f"\n{Fore.RED}{Style.BRIGHT}System Assessment: [WARN] POTENTIAL PHISHING ({score_pct:.0f}% confidence)")
-    elif result['assessment'] == "SPAM DETECTED":
-        print(f"\n{Fore.YELLOW}{Style.BRIGHT}System Assessment: [WARN] SPAM DETECTED ({score_pct:.0f}% confidence)")
+    confidence = result.get('confidence')
+    if confidence is None:
+        score_label = f"security-rule override; risk index {result.get('risk_score', 0.0) * 100:.0f}/100"
     else:
-        print(f"\n{Fore.GREEN}{Style.BRIGHT}System Assessment: [OK] SAFE ({score_pct:.0f}% confidence)")
+        score_label = f"{confidence * 100:.0f}% model probability"
+    if result['assessment'] == "POTENTIAL PHISHING":
+        print(f"\n{Fore.RED}{Style.BRIGHT}System Assessment: [WARN] POTENTIAL PHISHING ({score_label})")
+    elif result['assessment'] == "SPAM DETECTED":
+        print(f"\n{Fore.YELLOW}{Style.BRIGHT}System Assessment: [WARN] SPAM DETECTED ({score_label})")
+    else:
+        print(f"\n{Fore.GREEN}{Style.BRIGHT}System Assessment: [OK] SAFE ({score_label})")
         
     # Reasoning
     if result['reasons']:
@@ -137,22 +141,35 @@ def analyze_and_report(raw_content, analyzer):
     print(f"{Fore.WHITE}{Style.BRIGHT}==========================================")
     
     # Human in the Loop Feedback
-    prediction = result['ml']['prediction']
-    confidence = result['ml']['confidence']
+    prediction = {
+        'POTENTIAL PHISHING': 'Malicious',
+        'SPAM DETECTED': 'Spam',
+        'SAFE': 'Safe',
+    }[result['assessment']]
+    if result.get('assessment_basis') == 'security_rules':
+        confidence = result['risk_score'] if prediction != 'Safe' else 1.0 - result['risk_score']
+    else:
+        confidence = result['ml']['probabilities'].get(prediction, result['ml']['confidence'])
     
     while True:
-        verdict = input(f"\n{Fore.GREEN}{Style.BRIGHT}Do you want to flag this as Safe (S) or Malicious (M)? {Style.RESET_ALL}").strip().upper()
-        if verdict in ('S', 'M'):
-            human_verdict = "Safe" if verdict == 'S' else "Malicious"
+        verdict = input(f"\n{Fore.GREEN}{Style.BRIGHT}Final verdict: Safe (S), Spam (P), or Malicious (M)? {Style.RESET_ALL}").strip().upper()
+        if verdict in ('S', 'P', 'M'):
+            human_verdict = {'S': 'Safe', 'P': 'Spam', 'M': 'Malicious'}[verdict]
             break
-        print(f"{Fore.RED}Invalid input. Enter 'S' for Safe or 'M' for Malicious.")
+        print(f"{Fore.RED}Invalid input. Enter 'S' for Safe, 'P' for Spam, or 'M' for Malicious.")
         
-    # Check if human verdict differs from the ML prediction
+    # Check if the analyst verdict differs from the final assessment.
     if human_verdict != prediction:
-        print(f"\n{Fore.YELLOW}[WARN] Verdict mismatch! You marked this email as '{human_verdict}', but the ML model predicted '{prediction}'.")
+        print(f"\n{Fore.YELLOW}[WARN] Verdict mismatch! You marked this email as '{human_verdict}', but the assessment was '{prediction}'.")
         print(f"{Fore.YELLOW}Logging email to feedback log...")
         
-        if analyzer.log_feedback(result['metadata'], prediction, confidence, human_verdict):
+        feedback_metadata = {
+            **result['metadata'],
+            'body_text': result['metadata'].get('analysis_text', result['metadata']['body_text']),
+            'defanged_links': result['heuristics']['defanged_links'],
+            'attachments': result['attachments'],
+        }
+        if analyzer.log_feedback(feedback_metadata, prediction, confidence, human_verdict):
             print(f"{Fore.GREEN}[OK] Logged feedback to feedback_log.csv")
             
             # Prompt to retrain
@@ -165,7 +182,7 @@ def analyze_and_report(raw_content, analyzer):
         else:
             print(f"{Fore.RED}[ERROR] Failed to write feedback log.")
     else:
-        print(f"\n{Fore.GREEN}[OK] Verdict matches model prediction. No log entry required.")
+        print(f"\n{Fore.GREEN}[OK] Verdict matches the assessment. No log entry required.")
 
 def run_cli():
     """Runs the terminal analyst tool with interactive choices."""

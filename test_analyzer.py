@@ -3,6 +3,7 @@ import os
 import json
 import csv
 import shutil
+from unittest.mock import patch
 from analyzer import defang_url, EmailParser, HeuristicsAnalyzer, NaiveBayesClassifier, EmailAnalyzer
 
 class TestEmailAnalyzerCore(unittest.TestCase):
@@ -12,8 +13,14 @@ class TestEmailAnalyzerCore(unittest.TestCase):
         os.makedirs(self.test_dir, exist_ok=True)
         self.model_path = os.path.join(self.test_dir, "test_model.json")
         self.feedback_csv_path = os.path.join(self.test_dir, "test_feedback.csv")
+        self.dns_patcher = patch(
+            "utils.heuristics.resolve_domains",
+            return_value={"example.com": True},
+        )
+        self.dns_patcher.start()
 
     def tearDown(self):
+        self.dns_patcher.stop()
         # Clean up temp directory
         if os.path.exists(self.test_dir):
             shutil.rmtree(self.test_dir)

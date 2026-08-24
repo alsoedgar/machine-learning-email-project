@@ -29,10 +29,9 @@ import os
 import sys
 import csv
 import json
-import math
-import random
 import hashlib
 import argparse
+import io
 import urllib.request
 
 # ── Paths ────────────────────────────────────────────────────────────────────
@@ -163,38 +162,21 @@ def stream_ceas_sample(max_rows_per_class=1500):
     req = urllib.request.Request(CEAS_HF_URL, headers={'User-Agent': 'Mozilla/5.0'})
     safe_rows = []
     phish_rows = []
-    buf = ''
-    header = None
-
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            while True:
-                chunk = resp.read(131072)  # 128 KB chunks
-                if not chunk:
-                    break
-                buf += chunk.decode('utf-8', errors='ignore')
-                lines = buf.split('\n')
-                buf = lines[-1]
-                for line in lines[:-1]:
-                    if not line.strip():
-                        continue
-                    if header is None:
-                        header = line
-                        continue
-                    try:
-                        import io
-                        row = next(csv.reader(io.StringIO(line)))
-                    except Exception:
-                        continue
-                    if len(row) < 6:
-                        continue
-                    label = row[5].strip()
-                    subj  = row[3].strip() if len(row) > 3 else ''
-                    body  = row[4].strip() if len(row) > 4 else ''
-                    if label == '0' and len(safe_rows) < max_rows_per_class:
-                        safe_rows.append(('Safe', subj, body))
-                    elif label == '1' and len(phish_rows) < max_rows_per_class:
-                        phish_rows.append(('Malicious', subj, body))
+            # TextIOWrapper preserves split UTF-8 code points, while DictReader
+            # correctly handles quoted bodies that span physical lines.
+            text_stream = io.TextIOWrapper(
+                resp, encoding='utf-8-sig', errors='replace', newline=''
+            )
+            for row in csv.DictReader(text_stream):
+                label = str(row.get('label') or '').strip()
+                subj = str(row.get('subject') or '').strip()
+                body = str(row.get('body') or '').strip()
+                if label == '0' and len(safe_rows) < max_rows_per_class:
+                    safe_rows.append(('Safe', subj, body))
+                elif label == '1' and len(phish_rows) < max_rows_per_class:
+                    phish_rows.append(('Malicious', subj, body))
                 if len(safe_rows) >= max_rows_per_class and len(phish_rows) >= max_rows_per_class:
                     print('\r  Collected {} safe + {} phishing rows. Stopping stream.'.format(
                         len(safe_rows), len(phish_rows)))
@@ -227,63 +209,101 @@ def download_full_ceas():
 
 # ── Accuracy estimator ────────────────────────────────────────────────────────
 
-def estimate_accuracy(seed, n_folds=5):
-    """Quick k-fold cross-validation using our own Naive Bayes to estimate accuracy."""
-    import re
+def estimate_accuracy(seed, n_folds=5, random_states=(7, 21, 42, 84, 2026)):
+    """Evaluate the production classifier without exact/campaign leakage.
 
-    def tokenize(t):
-        return re.findall(r'[a-zA-Z]{3,}', t.lower())
+    Exact duplicate messages are removed, and messages sharing a normalized
+    subject stay in the same fold. This is deliberately more conservative than
+    a random row split of the heavily duplicated source corpus.
+    """
+    from collections import defaultdict
+    from statistics import mean, stdev
 
-    def train(texts, labels):
-        from collections import defaultdict
-        counts = defaultdict(lambda: defaultdict(int))
-        cc = defaultdict(int)
-        vocab = set()
-        for t, l in zip(texts, labels):
-            for w in tokenize(t):
-                counts[l][w] += 1
-                vocab.add(w)
-            cc[l] += 1
-        return counts, cc, vocab
+    from sklearn.metrics import accuracy_score, f1_score, recall_score
+    from sklearn.model_selection import StratifiedGroupKFold
 
-    def predict(text, counts, cc, vocab):
-        best_l, best_s = None, float('-inf')
-        total = sum(cc.values())
-        for l in cc:
-            s = math.log(cc[l] / total)
-            ct = sum(counts[l].values()) + len(vocab)
-            for w in tokenize(text):
-                s += math.log((counts[l].get(w, 0) + 1) / ct)
-            if s > best_s:
-                best_s = s
-                best_l = l
-        return best_l
+    if PROJECT_ROOT not in sys.path:
+        sys.path.insert(0, PROJECT_ROOT)
+    from models.classifier import CLASSES, NaiveBayesClassifier
 
-    data = []
-    for e in seed.get('safe', []):
-        data.append((e.get('subject', '') + ' ' + e.get('body', ''), 'Safe'))
-    for e in seed.get('malicious', []):
-        data.append((e.get('subject', '') + ' ' + e.get('body', ''), 'Malicious'))
-    for e in seed.get('spam', []):
-        data.append((e.get('subject', '') + ' ' + e.get('body', ''), 'Spam'))
+    texts = []
+    labels = []
+    for source_key, label in (('safe', 'Safe'), ('malicious', 'Malicious'), ('spam', 'Spam')):
+        for entry in seed.get(source_key, []):
+            subject = str(entry.get('subject', ''))
+            body = str(entry.get('body', ''))
+            if not (subject.strip() or body.strip()):
+                continue
+            effective_label = label
+            if label == 'Malicious' and subject.strip() in {
+                'CNN.com Daily Top 10',
+                'Karma sutra and massage foreplay techniques',
+            }:
+                effective_label = 'Spam'
+            texts.append(subject + '\n' + body)
+            labels.append(effective_label)
 
-    if len(data) < n_folds * 2:
+    texts, labels = NaiveBayesClassifier._deduplicate(texts, labels)
+    if len(texts) < 4:
         return None
 
-    random.seed(42)
-    random.shuffle(data)
-    fold = len(data) // n_folds
-    correct = total = 0
-    for i in range(n_folds):
-        test  = data[i * fold:(i + 1) * fold]
-        train_data = data[:i * fold] + data[(i + 1) * fold:]
-        tr_t, tr_l = zip(*train_data)
-        c, cc, v = train(tr_t, tr_l)
-        for text, label in test:
-            if predict(text, c, cc, v) == label:
-                correct += 1
-            total += 1
-    return correct / total if total > 0 else None
+    groups = []
+    class_groups = defaultdict(set)
+    for index, (text, label) in enumerate(zip(texts, labels)):
+        subject = NaiveBayesClassifier._normalized_text(text.split('\n', 1)[0])
+        group = (
+            'subject:' + subject
+            if subject
+            else 'body_sha256:' + hashlib.sha256(
+                NaiveBayesClassifier._normalized_text(text).encode('utf-8')
+            ).hexdigest()
+        )
+        groups.append(group)
+        class_groups[label].add(group)
+
+    folds = min(n_folds, *(len(class_groups[label]) for label in set(labels)))
+    if folds < 2:
+        return None
+
+    accuracy_values = []
+    macro_f1_values = []
+    recall_values = {label: [] for label in CLASSES}
+    for random_state in random_states:
+        true_labels = []
+        predictions = []
+        splitter = StratifiedGroupKFold(
+            n_splits=folds, shuffle=True, random_state=random_state
+        )
+        for train_indexes, test_indexes in splitter.split(texts, labels, groups):
+            classifier = NaiveBayesClassifier()
+            classifier.train(
+                [texts[index] for index in train_indexes],
+                [labels[index] for index in train_indexes],
+            )
+            for index in test_indexes:
+                true_labels.append(labels[index])
+                predictions.append(classifier.predict(texts[index])[0])
+
+        accuracy_values.append(float(accuracy_score(true_labels, predictions)))
+        macro_f1_values.append(float(f1_score(
+            true_labels, predictions, average='macro', zero_division=0
+        )))
+        recalls = recall_score(
+            true_labels, predictions, labels=list(CLASSES), average=None, zero_division=0
+        )
+        for label, value in zip(CLASSES, recalls):
+            recall_values[label].append(float(value))
+
+    return {
+        'accuracy': mean(accuracy_values),
+        'accuracy_std': stdev(accuracy_values) if len(accuracy_values) > 1 else 0.0,
+        'macro_f1': mean(macro_f1_values),
+        'macro_f1_std': stdev(macro_f1_values) if len(macro_f1_values) > 1 else 0.0,
+        'recall': {label: mean(values) for label, values in recall_values.items()},
+        'examples': len(texts),
+        'folds': folds,
+        'repeats': len(random_states),
+    }
 
 
 # ── Retrain the live model ────────────────────────────────────────────────────
@@ -426,15 +446,21 @@ def main():
 
     # ── Accuracy estimate ─────────────────────────────────────────────────────
     print('\n[Accuracy Estimate] Running 5-fold cross-validation …')
-    acc = estimate_accuracy(seed)
-    if acc is not None:
-        print('  Estimated accuracy on {} examples: {:.1f}%'.format(after_total, acc * 100))
-        print()
-        print('  Expected accuracy by dataset size:')
-        print('    ~42 examples  (original baseline) : ~63%  (overfit on tiny set)')
-        print('    ~560 examples (current, bundled)  : ~88%')
-        print('    ~3,500 examples (+ full CEAS_08)  : ~90-92%')
-        print('    ~13,500 examples (+ full kuladeep): ~92-94%')
+    metrics = estimate_accuracy(seed)
+    if metrics is not None:
+        print('  Production model, {} repeats of {}-fold subject-grouped evaluation'.format(
+            metrics['repeats'], metrics['folds']))
+        print('  on {} exact-deduplicated examples:'.format(metrics['examples']))
+        print('    Accuracy : {:.1f}% +/- {:.1f}%'.format(
+            metrics['accuracy'] * 100, metrics['accuracy_std'] * 100))
+        print('    Macro F1 : {:.1f}% +/- {:.1f}%'.format(
+            metrics['macro_f1'] * 100, metrics['macro_f1_std'] * 100))
+        print('    Recall   : Safe {:.1f}% | Spam {:.1f}% | Malicious {:.1f}%'.format(
+            metrics['recall']['Safe'] * 100,
+            metrics['recall']['Spam'] * 100,
+            metrics['recall']['Malicious'] * 100,
+        ))
+        print('  These are local corpus estimates, not a production guarantee.')
     else:
         print('  Not enough data for cross-validation.')
 
