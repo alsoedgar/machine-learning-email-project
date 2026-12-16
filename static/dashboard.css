@@ -1860,3 +1860,39 @@ body.dark-theme .btn-verdict-threat {
     }
 }
 
+
+/* Message entry and verdict */
+.input-tools, .privacy-note {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .5rem;
+    font-size: .8rem;
+    color: var(--text-muted);
+}
+.input-tools span { margin-right: auto; overflow-wrap: anywhere; }
+.privacy-note { justify-content: space-between; }
+#sampleBtn[hidden] { display: none; }
+#emailInput { resize: vertical; min-height: 10rem; }
+#emailInput.dragging, #emailInput:focus {
+    outline: 3px solid var(--primary-light);
+    border-color: var(--primary);
+}
+#emailInput.dragging { background: var(--primary-light); }
+#assessBtn { background: var(--primary); color: var(--app-bg); }
+#assessBtn:disabled, .input-tools button:disabled { cursor: default; opacity: .55; }
+#resultsCard { scroll-margin-top: 5rem; }
+#resBadge { display: flex; width: fit-content; margin: 0 auto; }
+#nextAction, .score-note {
+    margin: .75rem auto;
+    max-width: 44ch;
+    text-align: center;
+    line-height: 1.5;
+    font-size: .92rem;
+}
+.score-note { color: var(--text-muted); font-size: .78rem; }
+@media (max-width: 600px) {
+    .privacy-note span { display: none; }
+    .input-tools span { flex-basis: 100%; }
+    .card { padding: 1rem; }
+}

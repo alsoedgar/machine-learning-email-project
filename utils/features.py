@@ -136,7 +136,7 @@ class EmailFeatureExtractor:
         dangerous_extensions = {
             '.exe', '.scr', '.com', '.bat', '.cmd', '.ps1', '.vbs', '.vbe',
             '.js', '.jse', '.jar', '.msi', '.hta', '.lnk', '.iso', '.img',
-            '.docm', '.xlsm', '.pptm'
+            '.docm', '.xlsm', '.pptm', '.chm', '.cpl', '.wsf', '.wsh', '.reg', '.msix', '.url', '.sct'
         }
         dangerous_mime_types = {
             'application/x-msdownload',
@@ -160,7 +160,7 @@ class EmailFeatureExtractor:
             'application/vnd.ms-powerpoint.presentation.macroenabled.12',
         }
         for attachment in parsed_email.get('attachments', []):
-            filename = str(attachment.get('filename', '')).lower().strip()
+            filename = str(attachment.get('filename', '')).lower().strip().rstrip(' .')
             content_type = str(attachment.get('content_type', '')).lower().strip()
             if (
                 any(filename.endswith(ext) for ext in dangerous_extensions)

@@ -236,36 +236,92 @@ document.getElementById('btnResTabForensics').addEventListener('click', () => sw
 document.getElementById('btnResTabOrigin').addEventListener('click', () => switchResultsTab('origin'));
 document.getElementById('btnResTabLinks').addEventListener('click', () => switchResultsTab('links'));
 
-// Load eml files
-uploadBtn.addEventListener('click', () => fileInput.click());
-fileInput.addEventListener('change', (e) => {
-    const file = e.target.files[0];
-    if (file) {
-        if (file.size > 10 * 1024 * 1024) {
-            showToast('Email file must be 10 MB or smaller');
-            fileInput.value = '';
-            return;
-        }
-        const reader = new FileReader();
-        reader.onload = function(evt) {
-            emailInput.value = evt.target.result;
-            showToast(`Loaded ${file.name}`);
-            fileInput.value = '';
-        };
-        reader.onerror = () => showToast('Could not read that file');
-        reader.readAsText(file);
+const clearBtn = document.getElementById('clearBtn');
+const sampleBtn = document.getElementById('sampleBtn');
+const inputHint = document.getElementById('inputHint');
+const maxEmailBytes = 10 * 1024 * 1024;
+let fileGeneration = 0;
+
+function resetReview(filename = '') {
+    fileGeneration++;
+    analysisGeneration++;
+    activeAnalysisController?.abort();
+    currentResult = null;
+    for (const id of ['resultsCard', 'techIndicatorsCard', 'forensicCard']) {
+        document.getElementById(id).style.display = 'none';
     }
+    scanPlaceholder.style.display = 'flex';
+    const ready = Boolean(emailInput.value.trim());
+    assessBtn.disabled = !ready;
+    assessBtn.removeAttribute('aria-busy');
+    assessBtn.textContent = 'Check email';
+    clearBtn.disabled = !emailInput.value;
+    sampleBtn.hidden = Boolean(emailInput.value);
+    inputHint.textContent = filename || (ready
+        ? emailInput.value.length.toLocaleString() + ' characters'
+        : 'One file up to 10 MB');
+}
+
+emailInput.addEventListener('input', () => resetReview());
+emailInput.addEventListener('keydown', event => {
+    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+        event.preventDefault();
+        assessBtn.click();
+    }
+});
+clearBtn.addEventListener('click', () => {
+    emailInput.value = '';
+    resetReview();
+    emailInput.focus();
+});
+sampleBtn.addEventListener('click', () => {
+    emailInput.value = 'From: Account desk <alerts@example.org>\nSubject: Action required\nContent-Type: text/html\n\n<p>Verify your account immediately.</p>\n<a href="https://example.net/signin">https://example.org</a>';
+    resetReview('Example · disguised link');
+    assessBtn.focus();
 });
 
-// Trigger Analysis
-assessBtn.addEventListener('click', async () => {
-    const rawContent = emailInput.value.trim();
-    if (!rawContent) {
-        showToast("Please enter email text first");
-        return;
+async function loadEmailFile(files) {
+    const generation = ++fileGeneration;
+    if (files.length !== 1 || !/\.(eml|txt)$/i.test(files[0].name)) {
+        return showToast('Choose one .eml or .txt file.');
     }
-    await analyzeEmailText(rawContent, true);
+    const file = files[0];
+    if (file.size > maxEmailBytes) return showToast('Choose a file up to 10 MB.');
+    try {
+        const content = await file.text();
+        if (generation !== fileGeneration) return;
+        if (!content.trim()) return showToast('That file is empty.');
+        emailInput.value = content;
+        resetReview(file.name);
+        assessBtn.focus();
+    } catch {
+        showToast('Could not read that file.');
+    }
+}
+uploadBtn.addEventListener('click', () => fileInput.click());
+fileInput.addEventListener('change', () => {
+    if (fileInput.files.length) loadEmailFile(fileInput.files);
+    fileInput.value = '';
 });
+emailInput.addEventListener('dragover', event => {
+    if (!event.dataTransfer.types.includes('Files')) return;
+    event.preventDefault();
+    emailInput.classList.add('dragging');
+});
+emailInput.addEventListener('dragleave', () => emailInput.classList.remove('dragging'));
+emailInput.addEventListener('drop', event => {
+    emailInput.classList.remove('dragging');
+    if (!event.dataTransfer.files.length) return;
+    event.preventDefault();
+    loadEmailFile(event.dataTransfer.files);
+});
+assessBtn.addEventListener('click', () => {
+    if (new Blob([emailInput.value]).size > maxEmailBytes) {
+        return showToast('The message exceeds 10 MB.');
+    }
+    analyzeEmailText(emailInput.value, true);
+});
+resetReview();
 
 async function analyzeEmailText(rawContent, incrementStats = true) {
     if (activeAnalysisController) activeAnalysisController.abort();
@@ -299,15 +355,13 @@ async function analyzeEmailText(rawContent, incrementStats = true) {
 
         displayForensics(result);
         
-        // Smooth scroll to results panel to indicate completion
-        setTimeout(() => {
-            resultsCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-        }, 100);
+        resultsCard.focus({ preventScroll: true });
+        resultsCard.scrollIntoView({ block: 'start' });
     } catch (err) {
         if (err.name !== 'AbortError') showToast(err.message);
     } finally {
         if (generation === analysisGeneration) {
-            assessBtn.textContent = "Assess Safety";
+            assessBtn.textContent = "Check email";
             assessBtn.disabled = false;
             assessBtn.removeAttribute('aria-busy');
         }
@@ -390,16 +444,16 @@ function displayForensics(result) {
     document.getElementById('forensicCard').style.display = 'flex';
 
     const riskScore = Math.max(0, Math.min(1, Number(result.risk_score ?? result.ml.score ?? 0)));
-    const safetyScore = Math.round((1.0 - riskScore) * 100);
+    const riskIndex = Math.round(riskScore * 100);
     
-    scoreNumber.textContent = safetyScore;
+    scoreNumber.textContent = riskIndex;
     const safetyGauge = document.getElementById('safetyGauge');
     if (safetyGauge) {
-        safetyGauge.setAttribute('aria-label', `Safety score: ${safetyScore} out of 100`);
+        safetyGauge.setAttribute('aria-label', `Risk index: ${riskIndex} out of 100`);
     }
     
     const circumference = 251.2;
-    const offset = circumference - (safetyScore / 100) * circumference;
+    const offset = circumference - (riskIndex / 100) * circumference;
     scoreCircle.style.strokeDashoffset = offset;
 
     // Gauge Colors & Verdict Badge
@@ -423,6 +477,13 @@ function displayForensics(result) {
         resBadge.textContent = "LIKELY SAFE";
     }
 
+    document.getElementById('nextAction').textContent =
+        result.assessment === 'POTENTIAL PHISHING'
+            ? 'Avoid links and attachments. Contact the sender using a number or address you already trust.'
+            : result.assessment === 'SPAM DETECTED'
+                ? 'If you did not request this message, mark it as spam in your inbox.'
+                : 'Verify unexpected requests independently, especially requests for money or passwords.';
+
     // Security Findings List
     findingsList.innerHTML = '';
     
@@ -430,13 +491,15 @@ function displayForensics(result) {
     senderItem.className = 'finding-item';
     const isMismatch = result.heuristics.flags.domain_mismatch;
     const hasLinks = result.heuristics.defanged_links.length > 0;
-    const senderFinding = isMismatch
+    const senderFinding = !result.heuristics.sender_domain
+        ? 'Sender unavailable. Open the original .eml file to check it.'
+        : isMismatch
         ? 'Sender domain mismatch with links!'
         : (hasLinks
             ? 'No sender/link mismatch detected.'
             : 'No destination links were available for sender-domain comparison.');
     senderItem.innerHTML = `
-        <span class="finding-icon">${isMismatch ? '🔴' : '🟢'}</span>
+        <span class="finding-icon">${isMismatch ? '🔴' : (hasLinks && result.heuristics.sender_domain ? '🟢' : '⚪')}</span>
         <div>
             <span class="finding-title">Check sender address</span>
             <div class="finding-text">${escapeHtml(senderFinding)}</div>
@@ -450,8 +513,8 @@ function displayForensics(result) {
     fakeDomainItem.innerHTML = `
         <span class="finding-icon">${hasFake ? '🔴' : '🟢'}</span>
         <div>
-            <span class="finding-title">Domain Verification</span>
-            <div class="finding-text">${escapeHtml(hasFake ? 'Suspicious lookalike or unresolved domains detected!' : 'No lookalike or unresolved-domain signal detected.')}</div>
+            <span class="finding-title">Domain lookalikes</span>
+            <div class="finding-text">${escapeHtml(hasFake ? 'Possible brand impersonation detected.' : 'No known brand lookalike detected.')}</div>
         </div>
     `;
     findingsList.appendChild(fakeDomainItem);
@@ -985,12 +1048,7 @@ async function submitVerdict(verdict) {
         setTimeout(() => {
             if (currentResult !== submittedResult || analysisGeneration !== submittedGeneration) return;
             emailInput.value = '';
-            resultsCard.style.display = 'none';
-            document.getElementById('techIndicatorsCard').style.display = 'none';
-            document.getElementById('forensicCard').style.display = 'none';
-            scanPlaceholder.style.display = 'flex';
-            currentResult = null;
-            
+            resetReview();
             // Restore interactive buttons
             if (reviewInteractive && reviewStatus) {
                 reviewInteractive.style.display = 'block';
@@ -1160,6 +1218,7 @@ async function loadHistoryTable() {
             const loadHistoryLog = () => {
                 const rawEmail = `From: ${log.from}\nSubject: ${log.subject}\n\n${log.body_text}`;
                 emailInput.value = rawEmail;
+                resetReview('From feedback history');
                 switchTab('assess');
                 analyzeEmailText(rawEmail, false);
                 showToast("Loaded email from history log");

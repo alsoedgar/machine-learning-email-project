@@ -63,6 +63,9 @@ class EmailParser:
         Parses a raw email string or .eml content.
         Returns a dictionary with parsed elements.
         """
+        # A pasted URL otherwise looks like a header named "https" to the MIME parser.
+        if re.match(r'^\s*h(?:tt|xx)ps?://', raw_content, re.I):
+            raw_content = '\n' + raw_content
         msg = email.message_from_string(raw_content)
         
         subject = msg.get('Subject', '')
@@ -81,7 +84,7 @@ class EmailParser:
         if msg.is_multipart():
             for part_index, part in enumerate(msg.walk()):
                 if part_index >= 500:
-                    break
+                    raise ValueError("Email exceeds the 500-part inspection limit")
                 content_type = part.get_content_type()
                 content_disposition = part.get_content_disposition()
                 
@@ -113,8 +116,9 @@ class EmailParser:
                             b64_content = base64.b64encode(payload).decode('utf-8')
                             attachment['data_uri'] = f"data:{content_type};base64,{b64_content}"
                             inline_preview_bytes += size
-                        if len(attachments) < 100:
-                            attachments.append(attachment)
+                        if len(attachments) >= 100:
+                            raise ValueError("Email exceeds the 100-attachment inspection limit")
+                        attachments.append(attachment)
                 # Attachment
                 elif content_disposition == 'attachment' or part.get_filename():
                     filename = part.get_filename()
@@ -127,8 +131,9 @@ class EmailParser:
                     if payload:
                         sha256 = hashlib.sha256(payload).hexdigest()
                         size = len(payload)
-                        if len(attachments) < 100:
-                            attachments.append({
+                        if len(attachments) >= 100:
+                            raise ValueError("Email exceeds the 100-attachment inspection limit")
+                        attachments.append({
                                 'filename': decoded_filename,
                                 'sha256': sha256,
                                 'size': size,
@@ -181,21 +186,31 @@ class EmailParser:
                 else:
                     body_text = _decode_text(payload, charset)
                     
-        # Replace Content-ID (cid:...) references in HTML with local base64 Data URIs
-        if body_html:
-            for att in attachments:
-                if 'cid' in att and att['cid'] and 'data_uri' in att:
-                    # Match both cid:name and cid:<name>
-                    body_html = body_html.replace(f"cid:{att['cid']}", att['data_uri'])
-                    body_html = body_html.replace(f"cid:<{att['cid']}>", att['data_uri'])
-                    
         # Extract indicators before sanitizing the visual preview. If an email only
         # contains HTML, derive visible text so heuristics and ML do not miss it.
         links = EmailParser.extract_links(body_text, body_html)
+        password_field = False
         html_visible_text = ''
         if body_html:
             try:
                 soup = BeautifulSoup(body_html, 'html.parser')
+                password_field = any(
+                    str(field.get('type', '')).strip().lower() == 'password'
+                    for field in soup.find_all('input')
+                )
+                # Resolve only image sources and bound total expansion of repeated CIDs.
+                images = {a['cid']: a['data_uri'] for a in attachments
+                          if a.get('cid') and a.get('data_uri')}
+                remaining = 3 * 1024 * 1024
+                for image in soup.find_all('img', src=True):
+                    source = image['src']
+                    if source.lower().startswith('cid:'):
+                        uri = images.get(source[4:].strip('<>'))
+                        if uri and len(uri) <= remaining:
+                            image['src'] = uri
+                            remaining -= len(uri)
+                if images:
+                    body_html = str(soup)
                 html_visible_text = soup.get_text(separator='\n', strip=True)
             except Exception:
                 html_visible_text = ''
@@ -222,6 +237,7 @@ class EmailParser:
             'body_text': body_text,
             'analysis_text': analysis_text,
             'body_html': body_html,
+            'password_field': password_field,
             'links': links,
             'attachments': attachments
         }
@@ -279,12 +295,15 @@ class EmailParser:
         """Extracts URLs and their anchor text if HTML is present."""
         links = []
         seen_urls = set()
+        seen_anchors = set()
         
         # 1. Parse HTML links
         if body_html:
             try:
                 soup = BeautifulSoup(body_html, 'html.parser')
                 for a_tag in soup.find_all('a', href=True):
+                    if len(links) > 100:
+                        break
                     url = a_tag['href'].strip()
                     if url.startswith('//'):
                         url = 'https:' + url
@@ -294,7 +313,8 @@ class EmailParser:
                         continue  # Completely ignore automated Microsoft link
                     text = a_tag.get_text().strip()
                     
-                    if url not in seen_urls:
+                    if (url, text) not in seen_anchors:
+                        seen_anchors.add((url, text))
                         seen_urls.add(url)
                         links.append({
                             'url': url,
@@ -308,6 +328,8 @@ class EmailParser:
         text_to_scan = body_text
         url_pattern = re.compile(r'h(?:tt|xx)p(?:s)?://[^\s<>"\']+', re.I)
         for match in url_pattern.finditer(text_to_scan):
+            if len(links) > 100:
+                break
             url = match.group(0).strip()
             if url[-1] in ('.', ',', ';', ')'):
                 url = url[:-1]
@@ -321,4 +343,6 @@ class EmailParser:
                     'source': 'text'
                 })
                 
-        return links[:100]
+        if len(links) > 100:
+            raise ValueError("Email exceeds the 100-link inspection limit")
+        return links

@@ -2,6 +2,20 @@
 
 Email Assessor is a **local-first** Human-in-the-Loop (HITL) email security dashboard and CLI assistant. It parses raw email or EML content, hashes attachments, evaluates sender/authentication/link indicators, and runs a local calibrated TF-IDF text classifier. Optional Playwright link tracing can map redirects and capture webpage screenshots after an analyst explicitly selects a link.
 
+## Quick start for Windows
+
+If you have the Windows build, double-click **EmailAssessor.exe**. Leave its console open while you work. The app uses installed Playwright Chromium when available and otherwise opens your default browser. Press **Ctrl+C** in the console to stop the server.
+
+If you downloaded the source ZIP, extract it first. With **Python 3.13** installed, double-click **Start Email Assessor.cmd**. The launcher creates a project environment and installs dependencies on the first run. No administrator access is needed.
+
+1. Select **Try an example** or drop a single .eml or .txt file into the message box. Pasting the original email with headers also works.
+2. Press **Check email** or **Ctrl+Enter**. Higher scores indicate more risk. Verify unexpected requests independently even when a message looks safe.
+3. Use **Clear** to start over. Submitting a correction saves message details in the local feedback log and retrains the model.
+
+Ordinary checks work offline. Optional link previews contact external sites and can reveal your IP address and tracking tokens. To install their browser engine, run `.\EmailAssessor.exe --install-browser` in PowerShell from the executable’s folder, or use `python web_app.py --install-browser` from source. Use `--no-browser` to start the server without opening a window.
+
+The app accepts files up to 10 MB. It declines to score messages exceeding 250,000 extracted text characters, 500 MIME parts, 100 attachments or 100 distinct link and label pairs. It cannot verify sender identity from pasted text or establish that attachments are malware-free.
+
 ---
 
 # Preview images (Using fake information):
@@ -32,45 +46,55 @@ Unlike cloud-based security products, Email Assessor is designed with privacy an
 1. **No Cloud Classification API:** Email bodies, headers, attachment hashes, feedback, and model inference remain local. The app does not send email content to a cloud LLM or remote scanning service.
 2. **Localhost Binding:** Native runs bind strictly to `127.0.0.1` (normally port 5000; an OS-selected loopback port is used if 5000 is busy). This keeps the dashboard inaccessible from your LAN or Wi-Fi network. Docker maps its fixed port only to host loopback.
 3. **Private Local Datasets:** Logged training discrepancies and whitelist entries stay in the project data directory for source/Docker runs and `%LOCALAPPDATA%\EmailAssessor` for packaged Windows runs. No telemetry is gathered or transmitted.
-4. **Explicit Network Boundary:** Domain-existence checks can perform bounded DNS lookups during analysis. HTTP(S) requests to a destination occur only when you explicitly start a screenshot, redirect trace, or live sandbox action. The dashboard itself uses local/system fonts and does not load third-party UI assets.
+4. **Explicit Network Boundary:** Domain lookups are off by default. Set `EMAIL_ASSESSOR_DNS=1` before launching to allow bounded lookups that disclose domain names to your resolver. HTTP(S) requests to a destination occur only when you explicitly start a screenshot, redirect trace, or live sandbox action. The dashboard itself uses local/system fonts and does not load third-party UI assets.
 
 The native/local dashboard has no multi-user authentication layer because it is intentionally loopback-only. Do not expose it on a public or shared network without adding authentication, TLS, and a production WSGI deployment.
 
 ### Model Quality Snapshot
 
-The bundled corpus currently yields **95.8% ± 0.4% accuracy** and **92.7% ± 0.9% macro-F1** across five repeats of five-fold cross-validation. Exact duplicate messages are removed, and messages sharing a subject stay in the same fold to reduce campaign leakage. The evaluation covers 494 unique messages; mean recall is 98.6% Safe, 83.3% Malicious, and 91.6% Spam.
+We compared the prior model with three variants on 494 unique bundled messages using five repeats of five-fold cross-validation. Each normalized subject stays in one fold. The selected model uses character sequences that can cross word boundaries and fits the final classifier on all training examples after out-of-fold calibration.
+
+| Mean metric | Previous | Selected |
+|---|---:|---:|
+| Accuracy | 95.8% | 96.2% |
+| Macro F1 | 92.7% | 93.5% |
+| Malicious recall | 83.3% | 86.9% |
+| Spam recall | 91.6% | 92.4% |
+| Safe recall | 98.6% | 98.4% |
+
+Safe recall declined slightly. These folds informed model selection, so the estimates may be optimistic. An independent test set is still needed.
 
 These are local corpus estimates for the text model—not an external benchmark or a guarantee about live email. The Spam class now includes 61 varied, curated synthetic commercial/bulk-mail examples (79 deduplicated Spam messages total); this improves category coverage but is not a substitute for evaluation on an independent, current real-world corpus. Deterministic attachment, authentication, and deceptive-link rules are evaluated separately by regression tests. Re-run the grouped evaluation with:
 
 ```powershell
-python data/download_and_train.py
+python -c "from data.download_and_train import estimate_accuracy, load_seed; print(estimate_accuracy(load_seed()))"
 ```
 
 ---
 
 ## 🛡️ Hardened Browser Sandbox (Link Tracing & Live Sandbox Security)
 
-To inspect links safely, the application launches a headless Chromium instance using **Playwright**. To ensure that visiting malicious links cannot compromise your host machine, local network, or browser, we enforce strict security configurations across both static tracing and the **Live Interactive Sandbox**:
+Link previews run a separate headless Chromium instance using **Playwright**. These controls reduce exposure but cannot guarantee safe browsing.
 
 * **1. SSRF Mitigation:** The backend resolves every target hostname and rejects a request if any returned address is non-public, including loopback, private, link-local, and reserved ranges. Context-wide Playwright routing revalidates requests from pages and popups, blocks service workers and downloads, and separately validates WebSocket destinations. This materially reduces SSRF and rebinding risk, but browser sandboxing is defense-in-depth—not a guarantee against every browser or DNS exploit.
 * **2. Docker Gateway & Local-Name Blockers:** Explicit local hostnames such as `host.docker.internal`, `gateway.docker.internal`, `host.wsl`, `.local`, `.internal`, `.home`, and `.lan` are rejected alongside non-public resolved addresses.
 * **3. Execution Process Isolation & Active Sandboxing:** Chromium runs with the native browser sandbox fully enabled (do NOT run with `--no-sandbox` flags). It does not share cookies, session tokens, login history, cache, or credentials with your default web browser.
 * **4. Resource Controls:** Chromium's V8 JavaScript heap is capped at 512 MB. Docker additionally applies a 2 GB container memory limit. These controls reduce denial-of-service impact but cannot guarantee that a hostile page never consumes excessive resources.
-* **5. Zero Client-Side Script Execution (Base64 Proxy Delivery):** When you interact with a page in **Live Mode**, the target website's scripts and code *never* reach your browser. Your mouse clicks are translated into coordinates, sent to the server as API requests, and executed by Playwright. The server returns a clean base64-encoded PNG screenshot of the updated state. No malicious payloads, drive-by downloads, or scripts can execute on your local device.
+* **5. Screenshot previews.** Live mode sends interactions to Playwright and displays screenshots in the dashboard. The destination runs in a browser process on the host or in Docker. Never enter credentials or personal data.
 * **6. Stripped Device & Sensor Permissions:** All active device integrations are completely disabled:
   * Camera, Microphone, and Midi Access: Blocked.
   * Geolocation, Push Notifications, and Clipboard: Blocked.
 * **7. Escape & Popup Reduction:** Chromium launches with popup/new-content and audio restrictions, and the dashboard uses a strict Content Security Policy plus `<base target="_self">`. Destination content is returned to the dashboard as PNG data rather than embedded active page code.
 * **8. Volatile Session Lifecycles:** Closing the sandbox modal requests immediate teardown of the Playwright instance, destroying its browser context, session memory, local storage, and volatile cache as soon as the current browser action releases.
 * **9. Site Compatibility:** Playwright contexts use a standard desktop user agent and locale. Some sites can still detect or block automated browsers, so link previews are best-effort rather than guaranteed.
-* **10. Isolated Chromium App Window:** The dashboard opens in Playwright's own embedded Chromium binary with a dedicated `--user-data-dir`, not your default browser (Edge, Brave, Firefox, etc.). This prevents profile contamination, session restore loops, and ensures no browser extensions can interfere with analysis.
+* **10. Browser profile.** The dedicated app window uses a temporary profile. When the app falls back to your default browser, that browser's usual extensions and settings apply.
 
 ---
 
 ## 🐋 Docker Deployment (Recommended for Maximum Security)
 
 > [!IMPORTANT]
-> **For the strongest security posture, we strongly recommend running Email Assessor inside Docker.** Docker provides OS-level process isolation that protects your host machine even if a Chromium zero-day exploit is triggered by a malicious link. The standalone EXE runs Playwright directly on your host OS — Docker adds an entire container boundary between the malicious content and your files.
+> Docker adds an isolation boundary around Chromium. The supplied configuration grants SYS_ADMIN, so review the container settings and avoid opening live links when a local scan is sufficient.
 
 ### Why Docker is More Secure
 
@@ -226,10 +250,8 @@ If you just want to use the app without installing anything:
 * **Windows:**
   1. Go to the [**Releases**](../../releases) page of this repository.
   2. Download **`EmailAssessor.exe`** (Windows) from the latest release.
-  3. Double-click `EmailAssessor.exe` — the app will start automatically and open in its own dedicated Chromium window.
-  4. Keep the small status console open while using the app; it shows startup/download errors and provides a reliable `Ctrl+C` fallback if Chromium cannot launch.
-  
-  > **Note:** On first launch Windows may show a SmartScreen warning since the app is unsigned. Click **"More info" → "Run anyway"** to proceed.
+  3. Verify the source and compare the SHA-256 checksum when provided. Windows may flag unsigned builds.
+  4. Follow the quick start above. Published releases may predate changes on a development branch.
 
 * **macOS:**
   * The prebuilt `.exe` is a Windows binary and will not run natively on macOS. 
@@ -242,7 +264,7 @@ If you just want to use the app without installing anything:
 If you want to run the full web app with all features from the source:
 
 #### Prerequisites
-- **Python 3.10+** must be installed on your computer.
+- **Python 3.13** (tested) must be installed on your computer.
 
 * **Windows (PowerShell):**
   ```powershell
@@ -272,7 +294,7 @@ If you want to run the full web app with all features from the source:
   python3 web_app.py
   ```
 
-The app automatically opens its own Chromium window. It normally uses **[http://127.0.0.1:5000](http://127.0.0.1:5000)**; if that port is occupied, the status console prints and opens the safe loopback fallback port selected by the OS.
+The app opens an installed Playwright Chromium window or your default browser. It normally uses **[http://127.0.0.1:5000](http://127.0.0.1:5000)**; if that port is occupied, the status console prints and opens the safe loopback fallback port selected by the OS.
 
 ---
 
@@ -306,13 +328,7 @@ If you want to compile your own standalone application from source:
 * **Windows:**
   ```powershell
   pip install pyinstaller
-  pyinstaller --noconfirm --onefile `
-    --add-data "templates;templates" `
-    --add-data "static;static" `
-    --add-data "data;data" `
-    --icon="static/icon.ico" `
-    --name="EmailAssessor" `
-    web_app.py
+  pyinstaller EmailAssessor.spec
   ```
   The output will be `dist/EmailAssessor.exe`.
 
@@ -323,7 +339,7 @@ If you want to compile your own standalone application from source:
   pyinstaller --noconfirm --onefile --windowed \
     --add-data "templates:templates" \
     --add-data "static:static" \
-    --add-data "data:data" \
+    --add-data "data/seed_dataset.json:data" \
     --icon="static/icon.png" \
     --name="EmailAssessor" \
     web_app.py
@@ -334,11 +350,7 @@ If you want to compile your own standalone application from source:
 
 ## 🤝 Sharing & Distributing Safely
 
-To package this folder for teammates:
-1. **Clean Dynamic Files:** Delete the following files if they have been generated:
-   - `feedback_log.csv` (contains records of emails you have flagged)
-   - `model_state.joblib` (holds your locally trained text model)
-2. **Regeneration:** When the recipient runs the code, it will automatically train a fresh model file from the seed dataset.
+Distribute only the executable or a clean archive of tracked source files. Exclude feedback, custom trust lists and legacy model files. The app rebuilds its in-memory model from the bundled seed and local corrections at startup. It ignores old joblib caches.
 
 Packaged Windows builds keep mutable state under `%LOCALAPPDATA%\EmailAssessor`; remove that directory separately only when you intentionally want to erase that user's learned corrections and whitelist.
 

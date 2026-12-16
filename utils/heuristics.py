@@ -31,8 +31,8 @@ def _resolve_domain(domain):
     try:
         socket.getaddrinfo(domain, None, type=socket.SOCK_STREAM)
         return True
-    except socket.gaierror:
-        return False
+    except socket.gaierror as exc:
+        return False if exc.errno == socket.EAI_NONAME else None
     except Exception:
         return None
 
@@ -171,8 +171,11 @@ def is_lookalike_domain(domain):
         brand_sld = brand.split('.')[0]
         
         # Levenshtein distance check on SLD
+        # Short names like x.com otherwise match almost every two-letter domain.
+        if len(brand_sld) < 4:
+            continue
         dist = levenshtein_distance(sld, brand_sld)
-        if 0 < dist <= 2:
+        if 0 < dist <= (2 if len(brand_sld) >= 8 else 1):
             return brand
             
         # Substring lookalike check (e.g. paypal-security.com containing paypal)
@@ -273,9 +276,10 @@ class HeuristicsAnalyzer:
         sender_domain = cls.get_email_domain(email_data['from'])
         links = email_data['links']
         links_with_domains = [(link, cls.get_domain(link.get('url', ''))) for link in links]
+        flags['dns_enabled'] = os.getenv('EMAIL_ASSESSOR_DNS') == '1'
         resolutions = resolve_domains(
             ['example.com', sender_domain] + [domain for _, domain in links_with_domains]
-        )
+        ) if flags['dns_enabled'] else {}
         dns_available = any(value is True for value in resolutions.values())
         
         # Verify sender domain validity
@@ -285,8 +289,8 @@ class HeuristicsAnalyzer:
                 flags['fake_domain_detected'] = True
                 reasons.append(f"Sender domain '{sender_domain}' appears to impersonate legitimate brand domain '{lookalike_brand}'")
             elif dns_available and resolutions.get(sender_domain) is False:
-                flags['fake_domain_detected'] = True
-                reasons.append(f"Sender domain '{sender_domain}' does not resolve in DNS (likely a fake domain)")
+                flags['unresolved_domain'] = True
+                reasons.append(f"Sender domain '{sender_domain}' has no address record. This alone does not prove fraud.")
         
         mismatched_domains = []
         for link, link_domain in links_with_domains:
@@ -307,8 +311,8 @@ class HeuristicsAnalyzer:
                 flags['fake_domain_detected'] = True
                 reasons.append(f"Link destination domain '{link_domain}' appears to impersonate legitimate brand domain '{lookalike_brand}'")
             elif dns_available and resolutions.get(link_domain) is False:
-                flags['fake_domain_detected'] = True
-                reasons.append(f"Link destination domain '{link_domain}' does not resolve in DNS (likely a fake domain)")
+                flags['unresolved_domain'] = True
+                reasons.append(f"Link domain '{link_domain}' has no address record.")
                 
             if sender_domain and link_domain != sender_domain:
                 if (
@@ -346,6 +350,10 @@ class HeuristicsAnalyzer:
 
         subject_body = (email_data['subject'] + " " + email_data['body_text']).lower()
         
+        if email_data.get('password_field'):
+            flags['password_field'] = True
+            reasons.append("The email embeds a password field. Never enter credentials in an email.")
+
         # ── University Recruitment Scam profile matrix checks ──
         job_keywords = ["open position", "research assistant student", "paid per week", "any department", "work study", "part time job", "weekly salary", "undergraduate assistant"]
         chat_platforms = ["signal app", "telegram", "whatsapp", "text me at", "contact via signal"]
@@ -378,7 +386,7 @@ class HeuristicsAnalyzer:
         # Spam detection heuristics
         spam_keywords_found = []
         for kw in SPAM_KEYWORDS:
-            if kw in subject_body:
+            if re.search(r'\b' + re.escape(kw) + r'\b', subject_body):
                 spam_keywords_found.append(kw)
                 
         # Capitalization check in subject
@@ -394,7 +402,8 @@ class HeuristicsAnalyzer:
         currency_symbols = sum(subject_body.count(sym) for sym in ['$', '€', '£'])
         excessive_currency = currency_symbols >= 3
         
-        if spam_keywords_found or excessive_caps or excessive_currency:
+        # A mailing-list footer, uppercase acronym or price list alone is weak evidence.
+        if len(spam_keywords_found) + excessive_caps + excessive_currency >= 2:
             flags['spam_heuristics'] = True
             if spam_keywords_found:
                 reasons.append(f"Spam indicators detected: '{', '.join(list(set(spam_keywords_found))[:3])}'")

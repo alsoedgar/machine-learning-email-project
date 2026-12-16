@@ -30,6 +30,66 @@ class ParserAndDetectionRegressions(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.model_dir, ignore_errors=True)
 
+    def test_normal_scan_skips_dns_and_does_not_claim_missing_sender_alignment(self):
+        with patch.dict(os.environ, {"EMAIL_ASSESSOR_DNS": "0"}), \
+             patch("utils.heuristics.resolve_domains") as lookup:
+            result = self.analyzer.analyze_email("https://example.org/path")
+        lookup.assert_not_called()
+        self.assertEqual(result["heuristics"]["defanged_links"][0]["original"], "https://example.org/path")
+        self.assertNotIn("Sender domain aligns", result["summary"])
+
+    def test_unresolved_sender_is_not_automatically_an_impersonation(self):
+        with patch.dict(os.environ, {"EMAIL_ASSESSOR_DNS": "1"}), \
+             patch("utils.heuristics.resolve_domains", return_value={"example.com": True, "mail.example.org": False}):
+            result = self.analyzer.analyze_email("From: Pat <pat@mail.example.org>\n\nMeeting tomorrow")
+        self.assertTrue(result["heuristics"]["flags"]["unresolved_domain"])
+        self.assertFalse(result["heuristics"]["flags"]["fake_domain_detected"])
+
+    def test_weak_spam_signals_do_not_override_alone(self):
+        for subject, body in [("Project", "Discuss the promotion with Pat"),
+                              ("MEETING", "See you tomorrow"), ("Notes", "Unsubscribe")]:
+            result = heuristics_module.HeuristicsAnalyzer.analyze(
+                {"from": "", "links": [], "subject": subject, "body_text": body})
+            self.assertFalse(result["flags"]["spam_heuristics"])
+        self.assertIsNone(heuristics_module.is_lookalike_domain("ox.ac.uk"))
+        self.assertIsNone(heuristics_module.is_lookalike_domain("hr.org"))
+        self.assertTrue(heuristics_module.is_lookalike_domain("paypa1.com"))
+
+    def test_repeated_destination_preserves_deceptive_second_label(self):
+        result = self.analyzer.analyze_email(
+            'Content-Type: text/html\n\n<a href="https://example.org">Details</a>'
+            '<a href="https://example.org">https://example.net</a>')
+        self.assertTrue(result["heuristics"]["flags"]["display_text_mismatch"])
+        self.assertEqual(result["assessment"], "POTENTIAL PHISHING")
+
+    def test_embedded_password_field_survives_as_evidence_only(self):
+        result = self.analyzer.analyze_email(
+            'Content-Type: text/html\n\n<p>Agenda for tomorrow</p><input type="PASSWORD">')
+        self.assertTrue(result["heuristics"]["flags"]["password_field"])
+        self.assertEqual(result["assessment"], "POTENTIAL PHISHING")
+        self.assertGreaterEqual(result["risk_score"], 0.86)
+        self.assertNotIn("<input", result["metadata"]["body_html"])
+
+    def test_incomplete_inspection_does_not_return_a_verdict(self):
+        for raw in ("From: person@example.org\n\n", "a" * 250001,
+                    "\n".join(f"https://example.org/{n}" for n in range(101))):
+            with self.assertRaises(ValueError):
+                self.analyzer.analyze_email(raw)
+
+    def test_startup_ignores_writable_model_cache(self):
+        with tempfile.TemporaryDirectory() as folder, patch("models.classifier.joblib.load") as load:
+            with open(os.path.join(folder, "model_state.joblib"), "wb") as cache:
+                cache.write(b"untrusted cache")
+            analyzer = EmailAnalyzer(model_dir=folder)
+            load.assert_not_called()
+            self.assertIsNotNone(analyzer.classifier.pipeline)
+
+    def test_windows_shortcut_with_trailing_dot_is_flagged(self):
+        result = self.analyzer.analyze_email(
+            'Content-Disposition: attachment; filename="report.url."\n\ncontent')
+        self.assertEqual(result["assessment"], "POTENTIAL PHISHING")
+        self.assertTrue(result["metadata_features"]["dangerous_attachment"])
+
     def test_single_part_image_attachment_is_hashed(self):
         parsed = EmailParser.parse_raw_email(
             "From: sender@example.com\n"

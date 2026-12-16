@@ -217,12 +217,10 @@ class EmailAnalyzer:
                 
         os.makedirs(model_dir, exist_ok=True)
         self.model_dir = model_dir
-        self.model_path = os.path.join(model_dir, "model_state.joblib")
         self.feedback_csv_path = os.path.join(model_dir, "feedback_log.csv")
         self.whitelist_path = os.path.join(model_dir, "whitelisted_senders.json")
         
         # Bundled assets fallback paths
-        self.assets_model_path = os.path.join(assets_dir, "model_state.joblib")
         self.assets_whitelist_path = os.path.join(assets_dir, "whitelisted_senders.json")
         
         self.classifier = NaiveBayesClassifier()
@@ -231,23 +229,10 @@ class EmailAnalyzer:
             self._migrate_legacy_state(os.path.dirname(sys.executable))
         self.load_whitelist()
         
-        seed_emails, seed_labels = get_seed_dataset()
-        seed_hash = self.classifier.calculate_dataset_hash(seed_emails, seed_labels)
+        # Never deserialize a writable pickle at startup. Rebuild in memory
+        # from the bundled corpus and the same corrections used by retraining.
+        self.retrain_model()
 
-        # Load writable model state first, fallback to read-only assets. Dataset
-        # and library version checks prevent stale legacy weights from surviving.
-        loaded = self.classifier.load(self.model_path, expected_dataset_hash=seed_hash)
-        if not loaded:
-            loaded = self.classifier.load(self.assets_model_path, expected_dataset_hash=seed_hash)
-            
-        if not loaded:
-            self.classifier.train(seed_emails, seed_labels)
-            self.classifier.seed_dataset_hash = seed_hash
-            try:
-                self.classifier.save(self.model_path)
-            except Exception as e:
-                print(f"[!] Warning: Could not save model state: {e}")
-            
         self.hybrid_classifier = HybridPhishingClassifier(self.classifier)
 
     def _migrate_legacy_state(self, legacy_dir):
@@ -552,8 +537,10 @@ class EmailAnalyzer:
         if flags.get('suspicious_tld'):
             red_flags.append("**Suspicious Top-Level Domain (TLD)**: Contains links pointing to high-risk domains (e.g. `.xyz`, `.top`, `.click`).")
             
+        if flags.get('password_field'):
+            red_flags.append("**Password field**: This message requests credentials inside the email.")
         if flags.get('fake_domain_detected'):
-            red_flags.append("**Fake / Impersonated Domain**: Contains domains that do not resolve in DNS or suspiciously mimic popular brands.")
+            red_flags.append("**Fake / Impersonated Domain**: A domain resembles a known brand.")
             
         if flags.get('urgency_detected'):
             red_flags.append("**Urgency & Deadline Pressure**: Language contains coercive urgency cues designed to force fast actions.")
@@ -579,7 +566,12 @@ class EmailAnalyzer:
 
         # 3. Legitimate Indicators
         legit_indicators = []
-        if not flags.get('domain_mismatch'):
+        domains = [HeuristicsAnalyzer.get_domain(link['original'])
+                   for link in heuristics.get('defanged_links', [])]
+        aligned = bool(sender_domain and domains and all(
+            domain == sender_domain or domain.endswith('.' + sender_domain) for domain in domains
+        ))
+        if aligned:
             legit_indicators.append("Sender domain aligns with destination link domains.")
             
         sender_domain = HeuristicsAnalyzer.get_email_domain(parsed.get('from', ''))
@@ -604,7 +596,7 @@ class EmailAnalyzer:
             
         # Conflict warnings (e.g. spam/malicious predicted but whitelisted or domain aligns)
         if ml_pred in ('Spam', 'Malicious') and ml_conf > 0.90:
-            if not flags.get('domain_mismatch') or (sender_domain and any(wd == sender_domain for wd in self.whitelisted_domains)):
+            if aligned or (sender_domain and any(wd == sender_domain for wd in self.whitelisted_domains)):
                 legit_indicators.append(
                     f"⚠️ **Conflict Alert**: The text classifier is {ml_conf:.0%} confident this matches {ml_pred.lower()} patterns, "
                     f"but the sender domain is whitelisted or aligns with destination links. This discrepancy is typical "
@@ -653,6 +645,10 @@ class EmailAnalyzer:
         
         # Extract off-platform contacts (phones and alternative emails)
         body_and_subject = parsed['subject'] + "\n" + analysis_parsed['body_text']
+        if len(body_and_subject) > 250_000:
+            raise ValueError("Message text exceeds 250,000 characters. Check a shorter excerpt.")
+        if not body_and_subject.strip() and not parsed['attachments'] and not parsed.get('password_field') and not parsed['links']:
+            raise ValueError("No readable message found. Paste the email body or open the original .eml file.")
         phone_pattern = re.compile(r'\b(?:\+?1[-. ]?)?\(?[2-9]\d{2}\)?[-. ]?\d{3}[-. ]?\d{4}\b')
         phones = list(set(phone_pattern.findall(body_and_subject)))
         
@@ -674,6 +670,8 @@ class EmailAnalyzer:
             'emails': distinct_emails
         }
         
+        analysis_parsed['detected_contacts'] = parsed['detected_contacts']
+
         # Get sender geographic routing origin early to avoid UnboundLocalError
         origin_data = EmailFeatureExtractor.get_email_origin(raw_content)
         
@@ -713,7 +711,8 @@ class EmailAnalyzer:
 
         flags = heuristics_results['flags']
         hard_rule = bool(
-            flags.get('display_text_mismatch')
+            flags.get('password_field')
+            or flags.get('display_text_mismatch')
             or flags.get('fake_domain_detected')
             or flags.get('univ_scam_detected')
             or metadata_features.get('display_brand_mismatch', 0.0) > 0
@@ -724,6 +723,7 @@ class EmailAnalyzer:
             )
         )
         medium_signals = sum(bool(value) for value in (
+            flags.get('unresolved_domain'),
             flags.get('domain_mismatch'),
             flags.get('suspicious_tld'),
             flags.get('urgency_detected'),
@@ -762,7 +762,7 @@ class EmailAnalyzer:
 
         text_risk_score = 1.0 - ml_probs.get("Safe", 0.0)
         risk_score = text_risk_score
-        if assessment == "POTENTIAL PHISHING" and rule_override:
+        if hard_rule or combined_rule:
             risk_score = max(risk_score, 0.86 if hard_rule else 0.72)
         elif assessment == "SPAM DETECTED" and rule_override:
             risk_score = max(risk_score, 0.60)
@@ -889,14 +889,13 @@ class EmailAnalyzer:
         # If there is feedback, blend it with seed data
         if os.path.exists(self.feedback_csv_path):
             result = self.classifier.train_on_feedback(
-                self.feedback_csv_path, self.model_path, seed_emails, seed_labels
+                self.feedback_csv_path, None, seed_emails, seed_labels
             )
             if result:
                 return True
         # Fallback: retrain on seed data alone (no feedback yet)
         self.classifier.train(seed_emails, seed_labels)
         self.classifier.seed_dataset_hash = seed_hash
-        self.classifier.save(self.model_path)
         return True
 
     def take_screenshot(self, url):

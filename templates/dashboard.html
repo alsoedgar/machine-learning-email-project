@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Email Assessor - Dashboard</title>
     <!-- Updated path to point to your Flask static directory -->
-    <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}?v=3">
+    <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}?v=4">
     <link rel="shortcut icon" href="{{ url_for('static', filename='icon.png') }}" type="image/png">
     <!-- Keep dashboard links in the local application window. -->
     <base target="_self">
@@ -56,8 +56,8 @@
                 
                 <!-- Brand Welcome description (Spans full-width above columns) -->
                 <div class="hero">
-                    <h2>Forensic-grade email analysis at your fingertips.</h2>
-                    <p>Paste headers, body content, or upload raw files to detect phishing attempts, spoofed senders, and malicious payloads.</p>
+                    <h2>Check a suspicious email</h2>
+                    <p>Paste the message or open the original .eml file to include sender details and attachments.</p>
                 </div>
 
                 <!-- 2-Column Grid on Desktop -->
@@ -68,24 +68,30 @@
                         <!-- Email Assessment Input Card -->
                         <div class="card">
                             <div class="card-header">
-                                <span class="card-title">Email Assessment</span>
+                                <span class="card-title">Message</span>
                                 <button class="upload-btn" id="uploadBtn" type="button">
                                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/></svg>
-                                    Upload Email File
+                                    Open file
                                 </button>
                                 <input type="file" id="fileInput" accept=".eml,.txt,message/rfc822,text/plain" style="display: none;">
                             </div>
                             
                             <label class="sr-only" for="emailInput">Email content to assess</label>
-                            <textarea id="emailInput" placeholder="Paste email content, headers, or suspicious URLs here for deep analysis..."></textarea>
-                            
-                            <div style="display: flex; justify-content: space-between; align-items: center; font-size: 0.75rem; color: var(--text-muted);">
-                                <span>Auto-detecting format</span>
+                            <textarea id="emailInput" spellcheck="false" autocomplete="off" aria-describedby="inputHint"
+                                placeholder="Paste an email here or drop a .eml or .txt file"></textarea>
+                            <div class="input-tools">
+                                <span id="inputHint">One file up to 10 MB</span>
+                                <button type="button" class="upload-btn" id="sampleBtn">Try an example</button>
+                                <button type="button" class="upload-btn" id="clearBtn" disabled>Clear</button>
                             </div>
-
-                            <button class="btn-assess" id="assessBtn">
-                                Assess Safety
+                            <button class="btn-assess" id="assessBtn" disabled aria-keyshortcuts="Control+Enter Meta+Enter">
+                                Check email
                             </button>
+                            <div class="privacy-note">
+                                {% if dns_enabled %}DNS checks on · Domain names go to your DNS resolver.
+                                {% else %}Local scan · Links stay unopened{% endif %}
+                                <span>Ctrl / ⌘ + Enter</span>
+                            </div>
                         </div>
 
                         <!-- Stats counters panel -->
@@ -95,7 +101,7 @@
                                 <div class="stat-val" id="scannedCount">0</div>
                             </div>
                             <div class="stat-card">
-                                <div class="stat-label">Blocked Threats</div>
+                                <div class="stat-label">Phishing alerts</div>
                                 <div class="stat-val" id="blockedCount" style="color: var(--threat-color);">0</div>
                             </div>
                         </div>
@@ -153,7 +159,7 @@
                     <!-- Assess right-hand sub-container (Scan Results or Empty Placeholder) -->
                     <div class="assess-section">
                         <!-- Scan Results Card -->
-                        <div class="card" id="resultsCard" style="display: none;">
+                        <div class="card" id="resultsCard" tabindex="-1" aria-label="Email check results" style="display: none;">
                             <div class="score-row" style="margin-bottom: 0.75rem;">
                                 <span style="font-weight: 600; color: var(--text-main);">Analysis Result</span>
                                 <span style="font-size: 0.75rem; color: var(--text-muted);">Just now</span>
@@ -169,19 +175,21 @@
                             <!-- TAB 1: FORENSICS -->
                             <div id="resultsForensics" role="tabpanel" aria-labelledby="btnResTabForensics">
                                 <!-- Score ring gauge -->
-                                <div class="gauge-container" id="safetyGauge" role="img" aria-label="Safety score: 0 out of 100">
+                                <div class="gauge-container" id="safetyGauge" role="img" aria-label="Risk index: 0 out of 100">
                                     <svg class="gauge-svg" viewBox="0 0 100 100">
                                         <circle cx="50" cy="50" r="40" class="gauge-circle gauge-bg" />
                                         <circle cx="50" cy="50" r="40" class="gauge-circle gauge-fg" id="scoreCircle" />
                                     </svg>
                                     <div class="gauge-val">
                                         <span class="gauge-score" id="scoreNumber">0</span>
-                                        <span class="gauge-label">/ 100</span>
+                                        <span class="gauge-label">Risk / 100</span>
                                     </div>
                                 </div>
 
                                 <!-- Verdict Badge -->
-                                <span class="result-badge" id="resBadge">UNSET</span>
+                                <span class="result-badge" id="resBadge" role="status"></span>
+                                <p id="nextAction"></p>
+                                <p class="score-note">Higher scores mean more risk. The index combines model estimates and security rules. It is not a probability.</p>
 
                                 <!-- Forensic Summary box -->
                                 <div class="ioc-box" id="iocBox" style="display: none;">
@@ -273,8 +281,8 @@
                                 <polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/>
                                 <path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>
                             </svg>
-                            <h3 style="font-weight: 600; color: var(--text-main);">Awaiting Analysis</h3>
-                            <p style="font-size: 0.8rem; line-height: 1.4;">Paste email headers or load an EML file to view threat rings and run inline annotations.</p>
+                            <h3 style="font-weight: 600; color: var(--text-main);">What we check</h3>
+                            <p style="font-size: 0.8rem; line-height: 1.4;">We compare sender and link domains, look for risky attachments and check the wording for phishing or spam.</p>
                         </div>
                     </div>
 
@@ -427,6 +435,6 @@
     </div>
 
     <!-- Updated path to point to your Flask static directory -->
-    <script src="{{ url_for('static', filename='dashboard.js') }}?v=3" defer></script>
+    <script src="{{ url_for('static', filename='dashboard.js') }}?v=4" defer></script>
 </body>
 </html>

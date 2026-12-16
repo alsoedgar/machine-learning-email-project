@@ -170,7 +170,7 @@ def create_app_server(bind_host, is_docker=False):
 @app.route('/index.html')
 def index():
     """Renders the dashboard.html template securely from the templates directory"""
-    return render_template('dashboard.html')
+    return render_template('dashboard.html', dns_enabled=os.getenv('EMAIL_ASSESSOR_DNS') == '1')
 
 # ---------------------------------------------------------------------------
 # API routes use the JSON and same-origin checks in ``before_request``. Flask-
@@ -246,8 +246,9 @@ def api_clear_history():
         current_model_dir = analyzer.model_dir
         if os.path.exists(analyzer.feedback_csv_path):
             os.remove(analyzer.feedback_csv_path)
-        if os.path.exists(analyzer.model_path):
-            os.remove(analyzer.model_path)
+        legacy_model = os.path.join(current_model_dir, 'model_state.joblib')
+        if os.path.isfile(legacy_model):
+            os.remove(legacy_model)
         analyzer.__init__(model_dir=current_model_dir)
         return jsonify({'status': 'success'})
     except Exception:
@@ -277,6 +278,7 @@ def api_delete_log():
                 if headers:
                     writer.writerow(headers)
                 writer.writerows(rows_to_keep)
+            analyzer.retrain_model()
         
         return jsonify({'status': 'success'})
     except Exception as e:
@@ -515,14 +517,11 @@ def api_sandbox_scroll():
 # ---------------------------------------------------------------------------
 
 if __name__ == '__main__':
-    from threading import Timer, Thread, Event
+    from threading import Timer, Thread
     import subprocess
     import tempfile
     import glob
     import shutil
-    
-    # Event to signal when Playwright Chromium binary is ready
-    chromium_installed_event = Event()
     
     # PyInstaller environment path fix for Playwright
     # Force Playwright to search for browsers in the user's local AppData folder instead of the temporary extraction dir
@@ -555,55 +554,17 @@ if __name__ == '__main__':
                 return matches[-1]
         return None
 
-    # Auto-installation routine: verify if Chromium binary is installed, otherwise download it
-    def check_and_install_playwright():
-        try:
-            # First check if the binary already exists on disk (fast, no side effects)
-            chromium_path = _find_chromium_executable()
-            if chromium_path and os.path.exists(chromium_path):
-                print(f"[*] Playwright Chromium engine verified at: {chromium_path}")
-                chromium_installed_event.set()
-                return
-            
-            print("[!] Playwright Chromium driver not found. Starting automatic installation...")
-            # Find the playwright CLI module bundled inside the EXE or virtualenv
+    if '--install-browser' in sys.argv:
+        if getattr(sys, 'frozen', False):
             import playwright
-            pw_package_dir = os.path.dirname(playwright.__file__)
-            pw_cli = os.path.join(pw_package_dir, '__main__.py')
-            
-            if getattr(sys, 'frozen', False):
-                # In frozen mode, use the playwright CLI script directly with the bundled Python
-                pw_driver_dir = os.path.join(pw_package_dir, 'driver')
-                node_exe = os.path.join(pw_driver_dir, 'node.exe')
-                cli_js = os.path.join(pw_driver_dir, 'package', 'cli.js')
-                
-                if os.path.exists(node_exe) and os.path.exists(cli_js):
-                    subprocess.run([node_exe, cli_js, 'install', 'chromium'], check=True, timeout=120)
-                    print("[*] Playwright Chromium engine installed successfully!")
-                    chromium_installed_event.set()
-                else:
-                    print(f"[x] Playwright driver not found in bundled package. Run 'playwright install chromium' manually.")
-            else:
-                # Non-frozen (development) mode: safe to use sys.executable
-                subprocess.run([sys.executable, '-m', 'playwright', 'install', 'chromium'], check=True, timeout=120)
-                print("[*] Playwright Chromium engine installed successfully!")
-                chromium_installed_event.set()
-        except Exception as e:
-            print(f"[x] Auto-install failed: {e}")
-            print("[x] Please run 'playwright install chromium' manually for sandbox features.")
-
-    # Run check in a background thread to prevent delaying server startup
-    Thread(target=check_and_install_playwright, daemon=True).start()
+            driver = os.path.join(os.path.dirname(playwright.__file__), 'driver')
+            command = [os.path.join(driver, 'node.exe'), os.path.join(driver, 'package', 'cli.js')]
+        else:
+            command = [sys.executable, '-m', 'playwright']
+        subprocess.run(command + ['install', 'chromium'], check=True)
 
     def open_browser(app_port):
-        """
-        Open the Email Assessor dashboard in its own isolated Chromium window.
-        This deliberately bypasses the OS default browser (Brave, Edge, Firefox, etc.)
-        so the app always runs inside its own controlled Chromium environment.
-        
-        If Chromium is not installed yet (e.g. first run), it waits for the background
-        installation to finish, then automatically launches the dedicated window.
-        """
+        """Prefer installed Playwright Chromium, otherwise use the default browser."""
         # If running inside a Docker container, do not attempt to open any browser window.
         # The user will access it via http://localhost:5000 on the host.
         if os.path.exists('/.dockerenv') or os.environ.get('IS_DOCKER') == 'true':
@@ -616,22 +577,7 @@ if __name__ == '__main__':
             print("")
             return
 
-        # Check if we need to wait for installation thread to finish
         chromium_path = _find_chromium_executable()
-        if not (chromium_path and os.path.exists(chromium_path)):
-            print("")
-            print("  ================================================================")
-            print("  [!] Embedded Chromium is not yet installed.")
-            print("  [!] Downloading and configuring the engine in the background...")
-            print("  [!] The dashboard will open automatically in its dedicated window")
-            print("  [!] as soon as the installation is ready.")
-            print("  ================================================================")
-            print("")
-            
-            # Wait for background installation thread to complete (up to 120s timeout)
-            chromium_installed_event.wait(timeout=120)
-            chromium_path = _find_chromium_executable()
-
         if chromium_path and os.path.exists(chromium_path):
             try:
                 # Create an isolated temporary user-data-dir so the embedded Chromium:
@@ -669,14 +615,8 @@ if __name__ == '__main__':
             except Exception as e:
                 print(f"[!] Could not launch embedded Chromium window: {e}")
         
-        # Fallback: Open in the system default browser ONLY if the installer failed/timed out
         import webbrowser
-        print("")
-        print("  ================================================================")
-        print("  [!] Failed to load embedded Chromium. Falling back to default")
-        print("  [!] browser for session access.")
-        print("  ================================================================")
-        print("")
+        print("[*] Opening the default browser. Press Ctrl+C in this console to stop.")
         webbrowser.open(f'http://127.0.0.1:{app_port}')
 
     # Bind to 0.0.0.0 inside Docker to allow port-forwarding, default to 127.0.0.1 for native/EXE runs
@@ -687,13 +627,13 @@ if __name__ == '__main__':
     display_host = 'localhost' if is_docker else '127.0.0.1'
     print(f"================================================================")
     print(f"[*] Email Assessor running securely at http://{display_host}:{app_port}")
-    print(f"[*] Opening in a dedicated Chromium window (not your default browser).")
-    print(f"[*] Close the app window or press Ctrl+C in this terminal to exit.")
+    print("[*] Press Ctrl+C in this terminal to exit.")
     print(f"================================================================")
 
     # The server is already bound, so this window can never be opened against
     # an unrelated process that happened to own the preferred port.
-    Timer(1.0, open_browser, args=(app_port,)).start()
+    if '--no-browser' not in sys.argv:
+        Timer(1.0, open_browser, args=(app_port,)).start()
     try:
         server.serve_forever()
     finally:

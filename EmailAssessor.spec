@@ -5,7 +5,7 @@ a = Analysis(
     ['web_app.py'],
     pathex=[],
     binaries=[],
-    datas=[('templates', 'templates'), ('static', 'static'), ('data', 'data')],
+    datas=[('templates', 'templates'), ('static', 'static'), ('data/seed_dataset.json', 'data')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

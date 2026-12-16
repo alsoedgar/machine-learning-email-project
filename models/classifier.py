@@ -16,7 +16,7 @@ from sklearn.svm import LinearSVC
 
 
 CLASSES = ("Safe", "Spam", "Malicious")
-MODEL_FORMAT_VERSION = 3
+MODEL_FORMAT_VERSION = 4
 
 
 class NaiveBayesClassifier:
@@ -89,7 +89,7 @@ class NaiveBayesClassifier:
             (
                 "character",
                 TfidfVectorizer(
-                    analyzer="char_wb",
+                    analyzer="char",
                     ngram_range=(3, 5),
                     sublinear_tf=True,
                     min_df=1,
@@ -122,6 +122,8 @@ class NaiveBayesClassifier:
                 LinearSVC(C=1.0, class_weight="balanced", random_state=42),
                 method="sigmoid",
                 cv=calibration_cv,
+                # Calibrate out of fold, then fit the decision boundary on all examples.
+                ensemble=False,
             )
         else:
             # Very small third-party callers may not have two campaign groups
@@ -153,7 +155,6 @@ class NaiveBayesClassifier:
         if self.pipeline is None:
             raise RuntimeError("Classifier is not trained")
 
-        predicted = str(self.pipeline.predict([str(text or "")])[0])
         raw = self.pipeline.predict_proba([str(text or "")])[0]
         trained_classes = [str(label) for label in self.pipeline.classes_]
         probs = {label: 0.0 for label in CLASSES}
@@ -165,6 +166,7 @@ class NaiveBayesClassifier:
         if total <= 0:
             raise RuntimeError("Classifier returned invalid probabilities")
         probs = {label: value / total for label, value in probs.items()}
+        predicted = max(trained_classes, key=probs.get)
         return predicted, probs[predicted], probs
 
     def save(self, filepath):
@@ -269,5 +271,6 @@ class NaiveBayesClassifier:
         labels = [record[1] for record in feedback_records]
         self.train(list(seed_emails) + emails, list(seed_labels) + labels)
         self.seed_dataset_hash = self.calculate_dataset_hash(seed_emails, seed_labels)
-        self.save(model_path)
+        if model_path:
+            self.save(model_path)
         return True
